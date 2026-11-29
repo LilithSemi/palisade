@@ -105,12 +105,31 @@ const Prepared = struct {
     env: [:null]?[*:0]const u8,
 };
 
+// Brackish runs PureDarwin without a dyld shared cache. These libraries
+// form the on-disk runtime linked by libSystem and loaded by dyld.
+const brackish_runtime_libraries = [_]seatbelt.Rule{
+    .{ .path = "/usr/lib/libSystem.B.dylib", .access = .read_only, .reach = .literal },
+    .{ .path = "/usr/lib/system/libdyld.dylib", .access = .read_only, .reach = .literal },
+    .{ .path = "/usr/lib/libobjc.A.dylib", .access = .read_only, .reach = .literal },
+    .{ .path = "/usr/lib/libc++abi.dylib", .access = .read_only, .reach = .literal },
+    .{ .path = "/usr/lib/libc++.1.dylib", .access = .read_only, .reach = .literal },
+};
+
+fn onBrackish() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    var platform: std.c.utsname = undefined;
+    if (std.c.uname(&platform) != 0) return false;
+    return std.mem.startsWith(u8, std.mem.sliceTo(&platform.version, 0), "Brackish Darwin ");
+}
+
 fn prepare(
     arena: std.mem.Allocator,
     config: Config,
     argv: []const []const u8,
 ) SpawnError!Prepared {
-    const options = try optionsFor(arena, config);
+    var options = try optionsFor(arena, config);
+    if (onBrackish())
+        options.rules = try std.mem.concat(arena, seatbelt.Rule, &.{ &brackish_runtime_libraries, options.rules });
     const profile_buffer = try arena.alloc(u8, max_profile_bytes);
     var builder = seatbelt.Builder.init(profile_buffer);
     const profile = builder.finish(options) catch |err| switch (err) {
