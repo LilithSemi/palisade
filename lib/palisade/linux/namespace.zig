@@ -391,6 +391,7 @@ pub const MountError = error{
     SourceMissing,
     KernelTooOld,
     OverlayNotSupported,
+    OverlayPathNotPlain,
     DenyTargetIsDirectory,
     DenyTargetIsSymlink,
     BindSourceIsSymlink,
@@ -1181,6 +1182,11 @@ fn placeLink(
         try makePath(allocator, parent, .directory, diag);
     }
 
+    // The root can be one that other sandboxes are running in. A link that is
+    // there and already says this is left alone, so that none of them finds the
+    // name gone for a moment.
+    if (linkSays(target_z.ptr, link.link_to)) return;
+
     switch (linux.errno(linux.unlinkat(linux.AT.FDCWD, target_z.ptr, 0))) {
         .SUCCESS, .NOENT, .NOTDIR => {},
         .ISDIR => switch (linux.errno(linux.unlinkat(linux.AT.FDCWD, target_z.ptr, linux.AT.REMOVEDIR))) {
@@ -1203,12 +1209,25 @@ fn placeLink(
 
     switch (linux.errno(linux.symlinkat(link_to_z.ptr, linux.AT.FDCWD, target_z.ptr))) {
         .SUCCESS => {},
+        // Another sandbox of the same session made it between the two calls.
+        .EXIST => if (!linkSays(target_z.ptr, link.link_to)) {
+            note(diag, .substitute_link, .EXIST);
+            return error.Unexpected;
+        },
         .PERM, .ACCES, .ROFS => return error.NotPermitted,
         else => |err| {
             note(diag, .substitute_link, err);
             return error.Unexpected;
         },
     }
+}
+
+/// Whether `path` is a link whose own text is `link_to`.
+fn linkSays(path: [*:0]const u8, link_to: []const u8) bool {
+    var there: [std.fs.max_path_bytes]u8 = undefined;
+    const length = linux.readlinkat(linux.AT.FDCWD, path, &there, there.len);
+    if (linux.errno(length) != .SUCCESS) return false;
+    return std.mem.eql(u8, there[0..length], link_to);
 }
 
 fn hidePath(
@@ -1459,6 +1478,14 @@ fn buildOverlayMount(allocator: std.mem.Allocator, root: []const u8, o: Mount.Ov
 }
 
 pub fn mountOverlay(allocator: std.mem.Allocator, o: Mount.Overlay, diag: ?*?Diagnostic) MountError!void {
+    // The three directories go to the kernel in one string, where `:` parts a
+    // list of lower directories, `,` ends an option and `\\` escapes either. A
+    // name that holds one would be mounted as something the name does not say:
+    // a second lower directory that nobody was asked about, or another option.
+    for ([_][]const u8{ o.lower, o.upper, o.work }) |dir| {
+        if (std.mem.indexOfAny(u8, dir, ":,\\") != null) return error.OverlayPathNotPlain;
+    }
+
     const options = std.fmt.allocPrintSentinel(
         allocator,
         "lowerdir={s},upperdir={s},workdir={s},userxattr",
@@ -1746,6 +1773,55 @@ test "a substitution target that is a symbolic link is refused and never followe
     const beside = try tmp.dir.readFileAlloc(std.testing.io, "etc/real", gpa, .limited(4096));
     defer gpa.free(beside);
     try std.testing.expectEqualStrings("somebody else\n", beside);
+}
+
+test "an overlay is not mounted with a directory whose name the kernel would read as more than a name" {
+    // Overlayfs takes its directories in one string: `:` parts a list of lower
+    // directories, `,` ends an option, and `\\` escapes either. A directory with
+    // one of them in its name would be mounted as something its name does not say.
+    const gpa = std.testing.allocator;
+    const plain = Mount.Overlay{ .lower = "/a/lower", .upper = "/a/upper", .work = "/a/work", .target = "/a/target" };
+    for ([_][]const u8{ "/a/low:/b/secret", "/a/low,xino=on", "/a/low\\x" }) |odd| {
+        var each = plain;
+        each.lower = odd;
+        try std.testing.expectError(error.OverlayPathNotPlain, mountOverlay(gpa, each, null));
+        each = plain;
+        each.upper = odd;
+        try std.testing.expectError(error.OverlayPathNotPlain, mountOverlay(gpa, each, null));
+        each = plain;
+        each.work = odd;
+        try std.testing.expectError(error.OverlayPathNotPlain, mountOverlay(gpa, each, null));
+    }
+}
+
+test "a link the sandbox already has is left as it is, and one that says something else is replaced" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    try tmp.dir.createDirPath(io, "proc/self/fd");
+    try tmp.dir.createDirPath(io, "dev");
+
+    const links = [_]Substitution{.{ .link = .{ .target = "/dev/fd", .link_to = "/proc/self/fd" } }};
+    try substitute(gpa, root, &links, null);
+    const first = try tmp.dir.statFile(io, "dev/fd", .{ .follow_symlinks = false });
+
+    // A second sandbox of the session shares this root. A sandbox that is running
+    // must not see the name gone for a moment, so the same link is not made again.
+    try substitute(gpa, root, &links, null);
+    const second = try tmp.dir.statFile(io, "dev/fd", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(first.inode, second.inode);
+
+    try tmp.dir.createDirPath(io, "proc/other");
+    try substitute(gpa, root, &.{.{ .link = .{ .target = "/dev/fd", .link_to = "/proc/other" } }}, null);
+    var link_buffer: [64]u8 = undefined;
+    const says = link_buffer[0..try tmp.dir.readLink(io, "dev/fd", &link_buffer)];
+    try std.testing.expectEqualStrings("/proc/other", says);
 }
 
 test "a substitution that names nothing makes no call at all" {
