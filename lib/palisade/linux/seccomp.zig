@@ -11,7 +11,6 @@ pub const blocked_calls = [_]linux.SYS{
     .ptrace,
     .bpf,
     .userfaultfd,
-    .unshare,
     .setns,
     .process_vm_readv,
     .process_vm_writev,
@@ -222,6 +221,7 @@ pub fn build(allocator: std.mem.Allocator, options: Options) ![]bpf.Insn {
         try insns.append(allocator, bpf.stmt(bpf.RET_K, RET_ERRNO_PERM));
     }
 
+    try appendUnshareRule(allocator, &insns);
     try appendExecveatRule(allocator, &insns);
     try appendVsockRule(allocator, &insns);
     if (options.strict_wx) try appendWriteExecRules(allocator, &insns);
@@ -265,6 +265,29 @@ fn appendPrologue(
         try insns.append(allocator, bpf.jump(bpf.JMP_JEQ_K, number, 0, 1));
         try insns.append(allocator, bpf.stmt(bpf.RET_K, RET_ERRNO_PERM));
     }
+}
+
+/// What `unshare` may be asked for. Each is something a process shares with
+/// its own threads, and none of them is a namespace.
+const unshare_within_a_process: u32 = linux.CLONE.FS | linux.CLONE.FILES;
+
+fn appendUnshareRule(allocator: std.mem.Allocator, insns: *std.ArrayList(bpf.Insn)) !void {
+    // `unshare` is how a process leaves its namespaces, and it is also how a
+    // thread pool gives each thread a working directory of its own: Nix calls
+    // `unshare(CLONE_FS)` in every thread of its pool. The rule lists what it
+    // lets through and kills the rest, so a flag a later kernel adds is killed
+    // until somebody reads what it does.
+    const unshare_number: u32 = @intCast(@backingInt(linux.SYS.unshare));
+    try insns.append(allocator, bpf.jump(bpf.JMP_JEQ_K, unshare_number, 0, 8));
+    // The flags are a long. Nothing the kernel reads is in the upper half.
+    try insns.append(allocator, bpf.stmt(bpf.LD_W_ABS, bpf.offsetOfArgHigh(0)));
+    try insns.append(allocator, bpf.jump(bpf.JMP_JEQ_K, 0, 1, 0));
+    try insns.append(allocator, bpf.stmt(bpf.RET_K, RET_KILL_PROCESS));
+    try insns.append(allocator, bpf.stmt(bpf.LD_W_ABS, bpf.offsetOfArgLow(0)));
+    try insns.append(allocator, bpf.stmt(bpf.ALU_AND_K, ~unshare_within_a_process));
+    try insns.append(allocator, bpf.jump(bpf.JMP_JEQ_K, 0, 1, 0));
+    try insns.append(allocator, bpf.stmt(bpf.RET_K, RET_KILL_PROCESS));
+    try insns.append(allocator, bpf.stmt(bpf.LD_W_ABS, bpf.offset_of_nr));
 }
 
 fn appendExecveatRule(allocator: std.mem.Allocator, insns: *std.ArrayList(bpf.Insn)) !void {
@@ -744,7 +767,7 @@ test "the refusal block adds only itself, and leaves the call number for the che
     }
 }
 
-test "strict_wx off makes a shorter filter that reads no protection flag, but still reads execveat's" {
+test "strict_wx off makes a shorter filter that reads no protection flag, but still reads execveat's and unshare's" {
     const allocator = std.testing.allocator;
     const strict = try build(allocator, .{ .strict_wx = true });
     defer allocator.free(strict);
@@ -753,13 +776,20 @@ test "strict_wx off makes a shorter filter that reads no protection flag, but st
 
     try std.testing.expect(strict.len > loose.len);
 
-    var loose_masks: usize = 0;
+    // The two masks that are boundaries and not hardening: each stays.
+    var execveat_masks: usize = 0;
+    var unshare_masks: usize = 0;
     for (loose) |insn| {
         if (insn.code != bpf.ALU_AND_K) continue;
-        try std.testing.expectEqual(@as(u32, 0x1000), insn.k);
-        loose_masks += 1;
+        if (insn.k == 0x1000) {
+            execveat_masks += 1;
+        } else {
+            try std.testing.expectEqual(~unshare_within_a_process, insn.k);
+            unshare_masks += 1;
+        }
     }
-    try std.testing.expectEqual(@as(usize, 1), loose_masks);
+    try std.testing.expectEqual(@as(usize, 1), execveat_masks);
+    try std.testing.expectEqual(@as(usize, 1), unshare_masks);
 }
 
 test "the write and execute rule refuses with EPERM and does not kill" {
@@ -843,6 +873,68 @@ test "the shmat rule jumps over exactly its own five instructions" {
         found = true;
     }
     try std.testing.expect(found);
+}
+
+test "unshare is let through for what a process shares with its own threads, and killed for everything else" {
+    const allocator = std.testing.allocator;
+
+    inline for (.{ true, false }) |wx| {
+        const prog = try build(allocator, .{ .strict_wx = wx });
+        defer allocator.free(prog);
+
+        // What a thread pool does to give each thread a working directory of its own.
+        try std.testing.expectEqual(RET_ALLOW, evaluateWithArg0(prog, .unshare, linux.CLONE.FS));
+        try std.testing.expectEqual(RET_ALLOW, evaluateWithArg0(prog, .unshare, linux.CLONE.FILES));
+        try std.testing.expectEqual(RET_ALLOW, evaluateWithArg0(prog, .unshare, linux.CLONE.FS | linux.CLONE.FILES));
+        try std.testing.expectEqual(RET_ALLOW, evaluateWithArg0(prog, .unshare, 0));
+
+        // Every flag that makes a namespace, alone and beside a flag that is let through.
+        const namespaces = [_]u32{
+            linux.CLONE.NEWNS,  linux.CLONE.NEWUSER, linux.CLONE.NEWPID,    linux.CLONE.NEWNET,
+            linux.CLONE.NEWIPC, linux.CLONE.NEWUTS,  linux.CLONE.NEWCGROUP, linux.CLONE.NEWTIME,
+        };
+        for (namespaces) |flag| {
+            try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(prog, .unshare, flag));
+            try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(prog, .unshare, flag | linux.CLONE.FS));
+        }
+
+        // The rule lists what it lets through. A flag it does not list is killed,
+        // whether the kernel knows the flag or not.
+        try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(prog, .unshare, linux.CLONE.SYSVSEM));
+        try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(prog, .unshare, linux.CLONE.THREAD));
+        try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(prog, .unshare, 0xffff_ffff));
+        // The upper half of the argument is read too.
+        try std.testing.expectEqual(
+            RET_KILL_PROCESS,
+            evaluateWithArg0(prog, .unshare, (@as(u64, 1) << 32) | linux.CLONE.FS),
+        );
+    }
+}
+
+test "the unshare rule jumps over exactly its own eight instructions, and leaves the call number loaded" {
+    const allocator = std.testing.allocator;
+    const prog = try build(allocator, .{});
+    defer allocator.free(prog);
+
+    const unshare_number: u32 = @intCast(@backingInt(linux.SYS.unshare));
+    var found: usize = 0;
+    for (prog, 0..) |insn, i| {
+        if (insn.code != bpf.JMP_JEQ_K or insn.k != unshare_number) continue;
+        try std.testing.expectEqual(@as(u8, 0), insn.jt);
+        try std.testing.expectEqual(@as(u8, 8), insn.jf);
+        try std.testing.expectEqual(bpf.LD_W_ABS, prog[i + 8].code);
+        try std.testing.expectEqual(bpf.offset_of_nr, prog[i + 8].k);
+        found += 1;
+    }
+    // Once: it is not also on the list of calls killed whatever their arguments are.
+    try std.testing.expectEqual(@as(usize, 1), found);
+    for (blocked_calls) |call| try std.testing.expect(call != .unshare);
+}
+
+test "a helper is still killed for any unshare" {
+    const insns = try buildHelper(std.testing.allocator, &.{.unshare}, &.{}, null);
+    defer std.testing.allocator.free(insns);
+    try std.testing.expectEqual(RET_KILL_PROCESS, evaluateWithArg0(insns, .unshare, linux.CLONE.FS));
 }
 
 test "the execveat rule kills on AT_EMPTY_PATH and does not read strict_wx" {

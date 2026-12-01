@@ -737,6 +737,8 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         std.mem.eql(u8, args[1], "spawn-memfd-exec") or
         std.mem.eql(u8, args[1], "spawn-handle-escape") or
         std.mem.eql(u8, args[1], "spawn-vsock") or
+        std.mem.eql(u8, args[1], "spawn-unshare-fs") or
+        std.mem.eql(u8, args[1], "spawn-unshare-mount") or
         std.mem.eql(u8, args[1], "spawn-proc-self-mem-write-landlock") or
         std.mem.eql(u8, args[1], "spawn-proc-self-mem-write-mount") or
         std.mem.eql(u8, args[1], "spawn-setns-proc1") or
@@ -1040,6 +1042,18 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
     if (std.mem.eql(u8, args[1], "spawned-vsock")) {
         // The filter kills this on the domain argument alone.
         const rc = linux.socket(linux.AF.VSOCK, linux.SOCK.STREAM, 0);
+        return if (linux.errno(rc) == .SUCCESS) 0 else 1;
+    }
+
+    if (std.mem.eql(u8, args[1], "spawned-unshare-fs")) {
+        // No namespace is made: the process stops sharing its working directory with its threads.
+        const rc = linux.unshare(linux.CLONE.FS);
+        return if (linux.errno(rc) == .SUCCESS) 0 else 1;
+    }
+
+    if (std.mem.eql(u8, args[1], "spawned-unshare-mount")) {
+        // A namespace flag beside the flag that is let through. The filter kills the process before this line returns.
+        const rc = linux.unshare(linux.CLONE.FS | linux.CLONE.NEWNS);
         return if (linux.errno(rc) == .SUCCESS) 0 else 1;
     }
 
@@ -2141,6 +2155,20 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
             .env = &.{},
             .network = .none,
         }, &.{ "/probe", "spawned-vsock" }, .{});
+
+        return reportChildTerm(term);
+    }
+    if (std.mem.eql(u8, args[1], "spawn-unshare-fs") or std.mem.eql(u8, args[1], "spawn-unshare-mount")) {
+        const base = try baseEscapeConfig(arena);
+        const inside = if (std.mem.eql(u8, args[1], "spawn-unshare-fs")) "spawned-unshare-fs" else "spawned-unshare-mount";
+        const term = try sandbox.spawn(arena, .{
+            .root = root_arg,
+            .mounts = base.mounts,
+            .rules = base.rules,
+            .cwd = "/",
+            .env = &.{},
+            .network = .none,
+        }, &.{ "/probe", inside }, .{});
 
         return reportChildTerm(term);
     }

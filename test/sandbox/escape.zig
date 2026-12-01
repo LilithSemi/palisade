@@ -1307,6 +1307,24 @@ test "spawn applies every layer, and a spawned process cannot reopen a file by h
     }
 }
 
+test "spawn applies every layer, and a spawned process may unshare what it shares with its own threads" {
+    // What a thread pool does, Nix's among them. It makes no namespace.
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-unshare-fs", scratch.path());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "spawn applies every layer, and a spawned process cannot unshare a namespace beside a flag that is let through" {
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-unshare-mount", scratch.path());
+    switch (term) {
+        .signal => |sig| try std.testing.expectEqual(linux.SIG.SYS, sig),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "spawn applies every layer, and a spawned process cannot open an AF_VSOCK socket, regardless of the network mode" {
     // A vsock address names a hypervisor CID, not a route in any network namespace.
     var scratch = try scratchRoot();

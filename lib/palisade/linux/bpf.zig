@@ -52,6 +52,24 @@ pub fn offsetOfArgLow(index: u32) u32 {
     };
 }
 
+pub fn offsetOfArgHigh(index: u32) u32 {
+    std.debug.assert(index < 6);
+    const base = 16 + index * 8;
+    return switch (native_endian) {
+        .little => base + 4,
+        .big => base,
+    };
+}
+
+test "the two halves of an argument are four bytes apart, in the order the machine keeps them" {
+    for (0..6) |index| {
+        const low = offsetOfArgLow(@intCast(index));
+        const high = offsetOfArgHigh(@intCast(index));
+        try std.testing.expectEqual(@as(u32, 4), @max(low, high) - @min(low, high));
+        try std.testing.expectEqual(16 + @as(u32, @intCast(index)) * 8, @min(low, high));
+    }
+}
+
 test "an Insn is the eight byte layout the kernel expects" {
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Insn));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Insn, "code"));
