@@ -1333,7 +1333,7 @@ fn printBindSourceSymlinkFault(stderr_fd: i32) void {
 fn printBindTargetSymlinkFault(stderr_fd: i32) void {
     writeStderr(
         stderr_fd,
-        "sandbox: a bind mount target names a symbolic link, and it will not be followed. Name the real path, not a link to it.\n",
+        "sandbox: a mount target is a symbolic link, or its path goes through one, and it will not be followed. Name the real path, not a link to it.\n",
     );
 }
 
@@ -1786,16 +1786,19 @@ fn applyLayers(
     ) catch |err|
         dieNamespace(write_fd, config.stderr_fd, .mount_tree, err, diag);
 
+    namespace.pivotInto(allocator, config.root, &diag) catch |err|
+        dieNamespace(write_fd, config.stderr_fd, .pivot, err, diag);
+
+    // After the pivot, and by the names a program in the sandbox will use. These two
+    // go by name, and a tree that is bound in can hold a link with an absolute target:
+    // before the pivot that is a path of the machine's, and now it is one of the sandbox's.
     for (config.owned_directories) |owned| {
-        _ = namespace.ownDirectory(allocator, config.root, owned, &diag) catch |err|
+        _ = namespace.ownDirectory(allocator, "/", owned, &diag) catch |err|
             dieNamespace(write_fd, config.stderr_fd, .mount_tree, err, diag);
     }
 
-    namespace.substitute(allocator, config.root, config.substitutions, &diag) catch |err|
+    namespace.substitute(allocator, "/", config.substitutions, &diag) catch |err|
         dieNamespace(write_fd, config.stderr_fd, .mount_tree, err, diag);
-
-    namespace.pivotInto(allocator, config.root, &diag) catch |err|
-        dieNamespace(write_fd, config.stderr_fd, .pivot, err, diag);
 
     var cap_diag: ?capabilities.Diagnostic = null;
     capabilities.dropAll(&cap_diag) catch |err|

@@ -457,6 +457,61 @@ test "a deny_read entry with a symlinked intermediate component cannot write out
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
+test "a mount whose target goes through a link makes nothing where the link leads" {
+    // Sandboxed code can write to a tree that is mounted under the root, and a later
+    // sandbox of the same session makes its mount points there before it pivots. The
+    // deny mounts were pinned first. These are every other kind of mount.
+    for ([_][]const u8{ "bind-dir", "bind-file", "bind-leaf", "overlay", "proc", "scratch" }) |kind| {
+        var outside = try scratchRoot();
+        defer outside.cleanup();
+
+        var scratch = try scratchRoot();
+        defer scratch.cleanup();
+
+        var op_buffer: [64]u8 = undefined;
+        const op = try std.fmt.bufPrint(&op_buffer, "mount-through-link-{s}", .{kind});
+        const term = try runProbeArgv(&.{ probe_path, op, scratch.path(), outside.path() });
+        std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term) catch |err| {
+            // Which kind of mount it was, in the failure's trace.
+            try std.testing.expectEqualStrings("", kind);
+            return err;
+        };
+    }
+}
+
+test "a bind that is asked read only is read only whatever another sandbox renames meanwhile" {
+    // Two sandboxes of one session share the tree their mount points are in. The one that
+    // is running cannot move a mount point, and it can swap the directories above two of them.
+    var outside = try scratchRoot();
+    defer outside.cleanup();
+
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+
+    const term = try runProbeArgv(&.{ probe_path, "mark-race", scratch.path(), outside.path() });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "a denied file, a file bound into a read-only tree and a read-only bind hold, and a target does not climb out by .." {
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("mounts-hold", scratch.path());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "a link in the tree that is bound at /etc does not lead a substitution to the machine's own files" {
+    // The substitutions are made by name. They were made before the pivot, where a
+    // link with an absolute target is the machine's own path.
+    var outside = try scratchRoot();
+    defer outside.cleanup();
+
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+
+    const term = try runProbeArgv(&.{ probe_path, "spawn-substitute-link", scratch.path(), outside.path() });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
 test "a tool call inside the sandbox cannot reach the session's approval socket" {
     // This test connects to the socket first, or it would prove only that a missing path cannot be reached.
     var scratch = try scratchRoot();

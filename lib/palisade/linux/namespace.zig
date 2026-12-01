@@ -559,17 +559,267 @@ fn applyDenyMounts(
         const fd = try pinDenyTarget(allocator, root, deny.target, diag);
         defer _ = linux.close(fd);
 
-        var magic_buf: [64]u8 = undefined;
-        const magic_z = std.fmt.bufPrintSentinel(&magic_buf, "/proc/self/fd/{d}", .{fd}, 0) catch
+        const notice = try pinBindSource(source_z.ptr, diag);
+        defer _ = linux.close(notice.fd);
+        const tree_fd = try cloneTree(notice.fd, diag);
+        defer _ = linux.close(tree_fd);
+        try markReadOnlyAt(tree_fd, diag);
+        try attach(tree_fd, fd, diag);
+    }
+}
+
+/// Opens `target` under `root` one part at a time, makes the parts that are
+/// not there, and gives a descriptor of its last part. A part that is a link
+/// is refused and is never followed.
+///
+/// Code that ran in an earlier sandbox can write to a tree that is mounted
+/// under `root`, and this process has not pivoted yet. A link that code left
+/// there leads out of `root`. A mount point made by its name is then made
+/// wherever the link says, on the machine, and the mount goes there too.
+fn pinUnderRoot(
+    root: []const u8,
+    target: []const u8,
+    kind: PathKind,
+    diag: ?*?Diagnostic,
+) MountError!i32 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_z = terminate(&buffer, root) orelse return error.Unexpected;
+    // The root is the caller's own path and no sandbox wrote it, so a link at its end is followed.
+    const root_rc = linux.open(root_z.ptr, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(root_rc)) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        else => |err| {
+            note(diag, .mount_target_open, err);
             return error.Unexpected;
+        },
+    }
+    var dir_fd: i32 = @intCast(root_rc);
+    errdefer _ = linux.close(dir_fd);
 
-        try mountCall(source_z, magic_z, null, linux.MS.BIND, 0, diag);
+    var parts = std.mem.tokenizeScalar(u8, target, '/');
+    var part = parts.next() orelse return dir_fd;
+    while (true) {
+        // `..` at the top of the root is the directory that holds the root.
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) {
+            note(diag, .mount_target_open, .INVAL);
+            return error.Unexpected;
+        }
+        const next = parts.next();
+        const part_z = terminate(&buffer, part) orelse return error.Unexpected;
+        const opened = try pinPart(dir_fd, part_z.ptr, if (next == null) kind else .directory, diag);
+        _ = linux.close(dir_fd);
+        dir_fd = opened;
+        part = next orelse return dir_fd;
+    }
+}
 
-        const target = try std.fs.path.join(allocator, &.{ root, deny.target });
-        defer allocator.free(target);
-        const target_z = try allocator.dupeSentinel(u8, target, 0);
-        defer allocator.free(target_z);
-        try markReadOnly(target_z, diag);
+fn pinPart(
+    dir_fd: i32,
+    part: [*:0]const u8,
+    kind: PathKind,
+    diag: ?*?Diagnostic,
+) MountError!i32 {
+    // A part that is made and then gone again is somebody racing this walk.
+    var tries: usize = 0;
+    while (tries < 4) : (tries += 1) {
+        const fd_rc = linux.openat(dir_fd, part, .{
+            .PATH = true,
+            .DIRECTORY = kind == .directory,
+            .NOFOLLOW = true,
+            .CLOEXEC = true,
+        }, 0);
+        switch (linux.errno(fd_rc)) {
+            .SUCCESS => {
+                const fd: i32 = @intCast(fd_rc);
+                errdefer _ = linux.close(fd);
+                // O_PATH with O_NOFOLLOW opens a link itself where no directory is asked for.
+                if (try isLinkAt(fd, "", linux.AT.EMPTY_PATH, diag)) return error.BindTargetIsSymlink;
+                return fd;
+            },
+            .LOOP => return error.BindTargetIsSymlink,
+            .NOTDIR => {
+                // With O_DIRECTORY and O_NOFOLLOW together the kernel answers
+                // NOTDIR for a link, and for a file that is in the way.
+                if (try isLinkAt(dir_fd, part, linux.AT.SYMLINK_NOFOLLOW, diag)) return error.BindTargetIsSymlink;
+                note(diag, .mount_target_open, .NOTDIR);
+                return error.Unexpected;
+            },
+            .NOENT => try makePart(dir_fd, part, kind, diag),
+            .PERM, .ACCES => return error.NotPermitted,
+            else => |err| {
+                note(diag, .mount_target_open, err);
+                return error.Unexpected;
+            },
+        }
+    }
+    note(diag, .mount_target_open, .NOENT);
+    return error.Unexpected;
+}
+
+fn makePart(dir_fd: i32, part: [*:0]const u8, kind: PathKind, diag: ?*?Diagnostic) MountError!void {
+    switch (kind) {
+        .directory => switch (linux.errno(linux.mkdirat(dir_fd, part, 0o755))) {
+            .SUCCESS, .EXIST => {},
+            .PERM, .ACCES => return error.NotPermitted,
+            else => |err| {
+                note(diag, .mount_target_mkdir, err);
+                return error.Unexpected;
+            },
+        },
+        .file => {
+            const fd_rc = linux.openat(dir_fd, part, .{
+                .ACCMODE = .RDONLY,
+                .CREAT = true,
+                .EXCL = true,
+                .NOFOLLOW = true,
+                .CLOEXEC = true,
+            }, 0o644);
+            switch (linux.errno(fd_rc)) {
+                .SUCCESS => _ = linux.close(@intCast(fd_rc)),
+                .EXIST => {},
+                .PERM, .ACCES => return error.NotPermitted,
+                else => |err| {
+                    note(diag, .mount_target_open, err);
+                    return error.Unexpected;
+                },
+            }
+        },
+    }
+}
+
+fn isLinkAt(dir_fd: i32, path: [*:0]const u8, flags: u32, diag: ?*?Diagnostic) MountError!bool {
+    var stat_buf: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(dir_fd, path, flags, .{ .TYPE = true }, &stat_buf))) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        else => |err| {
+            note(diag, .mount_target_open, err);
+            return error.Unexpected;
+        },
+    }
+    return (stat_buf.mode & linux.S.IFMT) == linux.S.IFLNK;
+}
+
+/// The name of a descriptor for a call that takes a path. The kernel goes to
+/// the descriptor's own place and resolves nothing by name.
+fn descriptorPath(buffer: *[64]u8, fd: i32) MountError![:0]const u8 {
+    return std.fmt.bufPrintSentinel(buffer, "/proc/self/fd/{d}", .{fd}, 0) catch error.Unexpected;
+}
+
+const open_tree_clone: u32 = 0x1;
+const open_tree_cloexec: u32 = 0o2000000;
+
+/// A copy of the tree at `source_fd` as a mount that is nowhere yet. The
+/// descriptor is the mount itself, so it is marked before it is put anywhere,
+/// and nothing has to find it again by a name that somebody else can move.
+fn cloneTree(source_fd: i32, diag: ?*?Diagnostic) MountError!i32 {
+    const empty: [*:0]const u8 = "";
+    const rc = linux.syscall3(
+        .open_tree,
+        @as(usize, @bitCast(@as(isize, source_fd))),
+        @intFromPtr(empty),
+        open_tree_clone | open_tree_cloexec | linux.AT.EMPTY_PATH | linux.AT.RECURSIVE,
+    );
+    switch (linux.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .PERM, .ACCES => return error.NotPermitted,
+        .NOSYS => return error.KernelTooOld,
+        else => |err| {
+            note(diag, .mount_call, err);
+            return error.Unexpected;
+        },
+    }
+}
+
+/// A filesystem of its own kind as a mount that is nowhere yet. `options` is
+/// what `mount` takes as its data: `name=value` or `name`, with commas between.
+fn newMount(
+    fstype: [*:0]const u8,
+    options: []const u8,
+    attrs: u64,
+    call: Diagnostic.Call,
+    diag: ?*?Diagnostic,
+) MountError!i32 {
+    const fs_rc = linux.fsopen(fstype, .{ .CLOEXEC = true });
+    switch (linux.errno(fs_rc)) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        .NOSYS => return error.KernelTooOld,
+        else => |err| {
+            note(diag, call, err);
+            return error.Unexpected;
+        },
+    }
+    const fs_fd: i32 = @intCast(fs_rc);
+    defer _ = linux.close(fs_fd);
+
+    var room: [96]u8 = undefined;
+    var each = std.mem.tokenizeScalar(u8, options, ',');
+    while (each.next()) |option| {
+        const equals = std.mem.indexOfScalar(u8, option, '=');
+        const name_len = equals orelse option.len;
+        if (option.len + 2 > room.len) return error.Unexpected;
+        @memcpy(room[0..name_len], option[0..name_len]);
+        room[name_len] = 0;
+        const name: [*:0]const u8 = @ptrCast(&room);
+        const set_rc = if (equals) |at| set: {
+            const value = option[at + 1 ..];
+            @memcpy(room[name_len + 1 ..][0..value.len], value);
+            room[name_len + 1 + value.len] = 0;
+            break :set linux.fsconfig(fs_fd, .SET_STRING, name, @ptrCast(&room[name_len + 1]), 0);
+        } else linux.fsconfig(fs_fd, .SET_FLAG, name, null, 0);
+        switch (linux.errno(set_rc)) {
+            .SUCCESS => {},
+            .PERM, .ACCES => return error.NotPermitted,
+            else => |err| {
+                note(diag, call, err);
+                return error.Unexpected;
+            },
+        }
+    }
+    switch (linux.errno(linux.fsconfig(fs_fd, .CREATE, null, null, 0))) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        else => |err| {
+            note(diag, call, err);
+            return error.Unexpected;
+        },
+    }
+
+    const fsmount_cloexec: usize = 0x1;
+    const mount_rc = linux.syscall3(.fsmount, @as(usize, @bitCast(@as(isize, fs_fd))), fsmount_cloexec, @intCast(attrs));
+    switch (linux.errno(mount_rc)) {
+        .SUCCESS => return @intCast(mount_rc),
+        .PERM, .ACCES => return error.NotPermitted,
+        else => |err| {
+            note(diag, call, err);
+            return error.Unexpected;
+        },
+    }
+}
+
+/// Puts a mount that is nowhere yet on a place `pinUnderRoot` gave. Both are
+/// descriptors, so no name is resolved. `mount_fd` stays the mount afterwards.
+fn attach(mount_fd: i32, target_fd: i32, diag: ?*?Diagnostic) MountError!void {
+    const empty: [*:0]const u8 = "";
+    const rc = linux.move_mount(mount_fd, empty, target_fd, empty, .{
+        .F_SYMLINKS = false,
+        .F_AUTOMOUNTS = false,
+        .F_EMPTY_PATH = true,
+        .T_SYMLINKS = false,
+        .T_AUTOMOUNTS = false,
+        .T_EMPTY_PATH = true,
+        .SET_GROUP = false,
+    });
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        .NOSYS => return error.KernelTooOld,
+        else => |err| {
+            note(diag, .mount_call, err);
+            return error.Unexpected;
+        },
     }
 }
 
@@ -598,6 +848,10 @@ fn pinDenyTarget(
     var it = std.mem.splitScalar(u8, relative_target[1..], '/');
     var component = it.next() orelse return error.Unexpected;
     while (true) {
+        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) {
+            note(diag, .deny_target_open, .INVAL);
+            return error.Unexpected;
+        }
         const next = it.next();
         const component_z = try allocator.dupeSentinel(u8, component, 0);
         defer allocator.free(component_z);
@@ -722,27 +976,20 @@ fn makeNoticeFile(path: [*:0]const u8, deny_notice: []const u8, diag: ?*?Diagnos
 }
 
 fn buildBindMount(allocator: std.mem.Allocator, root: []const u8, b: Mount.Bind, diag: ?*?Diagnostic) MountError!void {
-    const target = try std.fs.path.join(allocator, &.{ root, b.target });
-    defer allocator.free(target);
-
     const source_z = try allocator.dupeSentinel(u8, b.source, 0);
     defer allocator.free(source_z);
 
     const pinned = try pinBindSource(source_z.ptr, diag);
     defer _ = linux.close(pinned.fd);
 
-    try makePath(allocator, target, pinned.kind, diag);
+    const target_fd = try pinUnderRoot(root, b.target, pinned.kind, diag);
+    defer _ = linux.close(target_fd);
 
-    const target_z = try allocator.dupeSentinel(u8, target, 0);
-    defer allocator.free(target_z);
-
-    var magic_buf: [64]u8 = undefined;
-    const magic_z = std.fmt.bufPrintSentinel(&magic_buf, "/proc/self/fd/{d}", .{pinned.fd}, 0) catch
-        return error.Unexpected;
-
-    try mountCall(magic_z, target_z, null, linux.MS.BIND | linux.MS.REC, 0, diag);
-
-    if (b.read_only) try markReadOnly(target_z, diag);
+    const tree_fd = try cloneTree(pinned.fd, diag);
+    defer _ = linux.close(tree_fd);
+    // Before it is anywhere a program could reach it, and by its own descriptor.
+    if (b.read_only) try markReadOnlyAt(tree_fd, diag);
+    try attach(tree_fd, target_fd, diag);
 }
 
 const PinnedSource = struct {
@@ -801,27 +1048,24 @@ fn buildProcMount(
     hide_other_users: bool,
     diag: ?*?Diagnostic,
 ) MountError!void {
-    const target = try std.fs.path.join(allocator, &.{ root, p.target });
-    defer allocator.free(target);
-
-    try makePath(allocator, target, .directory, diag);
-
-    const target_z = try allocator.dupeSentinel(u8, target, 0);
-    defer allocator.free(target_z);
+    const target_fd = try pinUnderRoot(root, p.target, .directory, diag);
+    defer _ = linux.close(target_fd);
 
     var option_room: [procfs_option_bytes]u8 = undefined;
     const options = procfsOptions(&option_room, hide_other_users, linux.getgid());
 
-    try mountCall(
+    const mount_fd = try newMount(
         "proc",
-        target_z,
-        "proc",
-        linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC,
-        if (options) |one| @intFromPtr(one.ptr) else 0,
+        if (options) |one| one else "",
+        mount_attr_nosuid | mount_attr_nodev | mount_attr_noexec,
+        .mount_call,
         diag,
     );
-    try maskProcEntries(allocator, root, target, diag);
-    try markReadOnly(target_z, diag);
+    defer _ = linux.close(mount_fd);
+    try attach(mount_fd, target_fd, diag);
+
+    try maskProcEntries(allocator, root, mount_fd, diag);
+    try markReadOnlyAt(mount_fd, diag);
 }
 
 pub const masked_proc_entries: []const []const u8 = &.{
@@ -1139,7 +1383,10 @@ pub fn ownDirectory(
 
 const proc_mask_source_name = ".palisade-proc-mask";
 
-fn maskProcEntries(allocator: std.mem.Allocator, root: []const u8, proc_target: []const u8, diag: ?*?Diagnostic) MountError!void {
+fn maskProcEntries(allocator: std.mem.Allocator, root: []const u8, proc_fd: i32, diag: ?*?Diagnostic) MountError!void {
+    var proc_buf: [64]u8 = undefined;
+    const proc_target = try descriptorPath(&proc_buf, proc_fd);
+
     const source = try std.fs.path.join(allocator, &.{ root, proc_mask_source_name });
     defer allocator.free(source);
 
@@ -1199,16 +1446,15 @@ fn existingPathKind(
 }
 
 fn buildOverlayMount(allocator: std.mem.Allocator, root: []const u8, o: Mount.Overlay, diag: ?*?Diagnostic) MountError!void {
-    const target = try std.fs.path.join(allocator, &.{ root, o.target });
-    defer allocator.free(target);
+    const target_fd = try pinUnderRoot(root, o.target, .directory, diag);
+    defer _ = linux.close(target_fd);
 
-    try makePath(allocator, target, .directory, diag);
-
+    var target_buf: [64]u8 = undefined;
     try mountOverlay(allocator, .{
         .lower = o.lower,
         .upper = o.upper,
         .work = o.work,
-        .target = target,
+        .target = try descriptorPath(&target_buf, target_fd),
     }, diag);
 }
 
@@ -1242,36 +1488,26 @@ pub fn mountScratch(
     size_bytes: ?u64,
     diag: ?*?Diagnostic,
 ) MountError!i32 {
-    var full: [std.fs.max_path_bytes]u8 = undefined;
-    const full_len = joinInto(&full, root, target) orelse return error.Unexpected;
-    try makeDirPath(full[0..full_len], diag);
-
-    var full_z: [std.fs.max_path_bytes]u8 = undefined;
-    const zeroed = terminate(&full_z, full[0..full_len]) orelse return error.Unexpected;
+    const target_fd = try pinUnderRoot(root, target, .directory, diag);
+    defer _ = linux.close(target_fd);
 
     var options_buffer: [32]u8 = undefined;
-    const options: [:0]const u8 = if (size_bytes) |bytes|
-        std.fmt.bufPrintSentinel(&options_buffer, "size={d}", .{bytes}, 0) catch return error.Unexpected
+    const options: []const u8 = if (size_bytes) |bytes|
+        std.fmt.bufPrint(&options_buffer, "size={d}", .{bytes}) catch return error.Unexpected
     else
         "";
 
-    const rc = linux.mount(
-        "tmpfs",
-        zeroed,
-        "tmpfs",
-        linux.MS.NOSUID | linux.MS.NODEV,
-        @intFromPtr(options.ptr),
-    );
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .PERM, .ACCES => return error.NotPermitted,
-        else => |err| {
-            note(diag, .scratch_mount, err);
-            return error.Unexpected;
-        },
-    }
+    const mount_fd = try newMount("tmpfs", options, mount_attr_nosuid | mount_attr_nodev, .scratch_mount, diag);
+    defer _ = linux.close(mount_fd);
+    try attach(mount_fd, target_fd, diag);
 
-    const fd_rc = linux.open(zeroed, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    // A descriptor that can be read, of the mount itself.
+    var mount_buf: [64]u8 = undefined;
+    const fd_rc = linux.open(
+        try descriptorPath(&mount_buf, mount_fd),
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        0,
+    );
     switch (linux.errno(fd_rc)) {
         .SUCCESS => {},
         .PERM, .ACCES => return error.NotPermitted,
@@ -1295,39 +1531,11 @@ pub fn scratchIsFull(fd: i32) bool {
     return stat_buf.f_bavail == 0;
 }
 
-fn joinInto(buffer: []u8, a: []const u8, b: []const u8) ?usize {
-    const left = if (a.len > 1 and a[a.len - 1] == '/') a[0 .. a.len - 1] else a;
-    const right = if (b.len > 0 and b[0] == '/') b[1..] else b;
-    const needed = left.len + 1 + right.len;
-    if (needed > buffer.len) return null;
-    @memcpy(buffer[0..left.len], left);
-    buffer[left.len] = '/';
-    @memcpy(buffer[left.len + 1 ..][0..right.len], right);
-    return needed;
-}
-
 fn terminate(buffer: []u8, text: []const u8) ?[:0]const u8 {
     if (text.len + 1 > buffer.len) return null;
     @memcpy(buffer[0..text.len], text);
     buffer[text.len] = 0;
     return buffer[0..text.len :0];
-}
-
-fn makeDirPath(path: []const u8, diag: ?*?Diagnostic) MountError!void {
-    std.debug.assert(path.len > 0 and path[0] == '/');
-
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len + 1 > buffer.len) return error.Unexpected;
-    @memcpy(buffer[0..path.len], path);
-
-    var i: usize = 1;
-    while (i <= path.len) : (i += 1) {
-        if (i < path.len and path[i] != '/') continue;
-        const kept = if (i < path.len) path[i] else 0;
-        buffer[i] = 0;
-        try makeDir(@ptrCast(&buffer), diag);
-        buffer[i] = kept;
-    }
 }
 
 const MountAttr = extern struct {
@@ -1343,17 +1551,22 @@ const mount_attr_nosuid: u64 = 0x00000002;
 
 const mount_attr_nodev: u64 = 0x00000004;
 
+const mount_attr_noexec: u64 = 0x00000008;
+
 // mount_setattr only ever adds an attribute, never removes one.
 // A flag the kernel already locked is never touched and never guessed at.
-fn markReadOnly(target: [*:0]const u8, diag: ?*?Diagnostic) MountError!void {
+// It takes the mount by its own descriptor, which `cloneTree` and `newMount` give.
+// A name would be resolved again, and could lead to another mount.
+fn markReadOnlyAt(fd: i32, diag: ?*?Diagnostic) MountError!void {
     var attr = MountAttr{
         .attr_set = mount_attr_rdonly | mount_attr_nosuid | mount_attr_nodev,
     };
+    const empty: [*:0]const u8 = "";
     const rc = linux.syscall5(
         .mount_setattr,
-        @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))),
-        @intFromPtr(target),
-        @as(usize, linux.AT.RECURSIVE),
+        @as(usize, @bitCast(@as(isize, fd))),
+        @intFromPtr(empty),
+        @as(usize, linux.AT.EMPTY_PATH | linux.AT.RECURSIVE),
         @intFromPtr(&attr),
         @sizeOf(MountAttr),
     );

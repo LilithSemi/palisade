@@ -61,6 +61,200 @@ fn enterTestRoot(arena: std.mem.Allocator, root: []const u8) !void {
     try namespace.pivotInto(arena, root, null);
 }
 
+const mount_through_link = "mount-through-link-";
+
+/// Builds a root in which `/work` is a tree that sandboxed code can write to, and in it
+/// a link that leads to `outside`: what the code of an earlier call can leave behind.
+/// Then makes one more mount, whose target goes through that link. Exit 1 is the fault:
+/// something was made or mounted in `outside`. Exit 0 is the refusal.
+fn mountThroughLink(arena: std.mem.Allocator, kind: []const u8, root: []const u8, outside: []const u8) !u8 {
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    try makeTestDir(arena, work);
+    const source_dir = try std.fs.path.join(arena, &.{ root, "source" });
+    try makeTestDir(arena, source_dir);
+    try writeTestFile(arena, try std.fs.path.join(arena, &.{ source_dir, "marker" }), "from the source\n");
+    const source_file = try std.fs.path.join(arena, &.{ root, "source-file" });
+    try writeTestFile(arena, source_file, "a file\n");
+    const upper = try std.fs.path.join(arena, &.{ root, "upper" });
+    try makeTestDir(arena, upper);
+    const overlay_work = try std.fs.path.join(arena, &.{ root, "overlay-work" });
+    try makeTestDir(arena, overlay_work);
+
+    const link_z = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ work, "link" }), 0);
+    const outside_z = try arena.dupeSentinel(u8, outside, 0);
+    if (linux.errno(linux.symlink(outside_z.ptr, link_z.ptr)) != .SUCCESS) return 3;
+
+    enterOrEndUnmeasured(.{ .new_net = true, .mount = true });
+
+    const Mount = namespace.Mount;
+    const work_bind = Mount{ .bind = .{ .source = work, .target = "/work", .read_only = false } };
+    const through: ?Mount = if (std.mem.eql(u8, kind, "bind-dir"))
+        .{ .bind = .{ .source = source_dir, .target = "/work/link/sub", .read_only = true } }
+    else if (std.mem.eql(u8, kind, "bind-file"))
+        .{ .bind = .{ .source = source_file, .target = "/work/link/sub/leaf", .read_only = true } }
+    else if (std.mem.eql(u8, kind, "bind-leaf"))
+        // The link is the target itself, and the source is a directory.
+        .{ .bind = .{ .source = source_dir, .target = "/work/link", .read_only = true } }
+    else if (std.mem.eql(u8, kind, "overlay"))
+        .{ .overlay = .{ .lower = source_dir, .upper = upper, .work = overlay_work, .target = "/work/link/over" } }
+    else if (std.mem.eql(u8, kind, "proc"))
+        .{ .proc = .{ .target = "/work/link/proc" } }
+    else if (std.mem.eql(u8, kind, "scratch"))
+        null
+    else
+        return 2;
+
+    const result: namespace.MountError!void = if (through) |one|
+        namespace.buildRoot(arena, root, &.{ work_bind, one }, false, namespace.default_deny_notice, null)
+    else made: {
+        namespace.buildRoot(arena, root, &.{work_bind}, false, namespace.default_deny_notice, null) catch return 3;
+        const fd = namespace.mountScratch(root, "/work/link/tmp", 1 << 20, null) catch |err| break :made err;
+        _ = linux.close(fd);
+        break :made {};
+    };
+
+    // Still reachable by its own name, since `buildRoot` never pivots.
+    for ([_][]const u8{ "sub", "over", "proc", "tmp", "marker" }) |name| {
+        const made_z = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ outside, name }), 0);
+        const fd_rc = linux.open(made_z.ptr, .{ .PATH = true, .NOFOLLOW = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) continue;
+        _ = linux.close(@intCast(fd_rc));
+        return 1;
+    }
+    if (result) |_| return 5 else |err| return if (err == error.BindTargetIsSymlink) 0 else 5;
+}
+
+/// How many roots `markRace` builds. One in eight was wrong before the mark took a
+/// descriptor of the mount itself, so this many do not pass by luck.
+const mark_race_rounds = 200;
+
+/// A bind that is asked read only must be read only, whatever another sandbox of the
+/// session does to the tree it is mounted in meanwhile. That other sandbox cannot rename
+/// a mount point. It can swap the two directories that hold one each, and a read-only
+/// mark that finds its mount by name then marks the other one. Exit 1 is the fault: a
+/// file was written through the read-only bind, to its source on the machine.
+fn markRace(arena: std.mem.Allocator, root: []const u8, outside: []const u8) !u8 {
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    try makeTestDir(arena, work);
+    const names = [_][]const u8{ "a", "b" };
+    var sources: [2][]const u8 = undefined;
+    for (names, &sources) |name, *source| {
+        const dir = try std.fs.path.join(arena, &.{ work, name });
+        try makeTestDir(arena, dir);
+        try makeTestDir(arena, try std.fs.path.join(arena, &.{ dir, "sub" }));
+        source.* = try std.fs.path.join(arena, &.{ outside, name });
+        try makeTestDir(arena, source.*);
+    }
+    const a_z = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ work, "a" }), 0);
+    const b_z = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ work, "b" }), 0);
+
+    // The other sandbox, as far as this matters: it swaps the two directories and does nothing else.
+    const racer_rc = linux.fork();
+    if (linux.errno(racer_rc) != .SUCCESS) return 3;
+    if (racer_rc == 0) {
+        while (true) _ = linux.renameat2(linux.AT.FDCWD, a_z.ptr, linux.AT.FDCWD, b_z.ptr, .{ .EXCHANGE = true });
+    }
+    const racer: linux.pid_t = @intCast(racer_rc);
+    defer {
+        _ = linux.kill(racer, linux.SIG.KILL);
+        var status: i32 = 0;
+        _ = linux.waitpid(racer, &status, 0);
+    }
+
+    var round: usize = 0;
+    while (round < mark_race_rounds) : (round += 1) {
+        const child_rc = linux.fork();
+        if (linux.errno(child_rc) != .SUCCESS) return 3;
+        if (child_rc == 0) {
+            enterOrEndUnmeasured(.{ .new_net = true, .mount = true });
+            // A root that is not built is no fault here. A file on the machine is.
+            namespace.buildRoot(arena, root, &.{
+                .{ .bind = .{ .source = work, .target = "/work", .read_only = false } },
+                .{ .bind = .{ .source = sources[0], .target = "/work/a/sub", .read_only = false } },
+                .{ .bind = .{ .source = sources[1], .target = "/work/b/sub", .read_only = true } },
+            }, false, namespace.default_deny_notice, null) catch linux.exit(0);
+            // What sandboxed code does next: it writes wherever it is let.
+            for (names) |name| {
+                const path = std.fs.path.joinZ(arena, &.{ root, "work", name, "sub", "written" }) catch linux.exit(0);
+                const fd_rc = linux.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+                if (linux.errno(fd_rc) == .SUCCESS) _ = linux.close(@intCast(fd_rc));
+            }
+            linux.exit(0);
+        }
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(child_rc), &status, 0);
+        if (linux.W.IFEXITED(@bitCast(status)) and linux.W.EXITSTATUS(@bitCast(status)) == namespace.nothing_measured_exit_status) {
+            return namespace.nothing_measured_exit_status;
+        }
+    }
+
+    const written = try std.fs.path.joinZ(arena, &.{ sources[1], "written" });
+    const fd_rc = linux.open(written.ptr, .{ .PATH = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 0;
+    _ = linux.close(@intCast(fd_rc));
+    return 1;
+}
+
+/// What the mounts are for, on a tree nobody tampers with: a denied file reads as the
+/// notice and cannot be written, a file can be bound over one in a read-only tree, a
+/// read-only bind refuses a write, and a target cannot climb out of the root by `..`.
+/// The exit status says which did not hold.
+fn mountsHold(arena: std.mem.Allocator, root: []const u8) !u8 {
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    try makeTestDir(arena, work);
+    const secret = "the bytes a tool call must not read\n";
+    try writeTestFile(arena, try std.fs.path.join(arena, &.{ work, "secret" }), secret);
+
+    const fixed = try std.fs.path.join(arena, &.{ root, "fixed" });
+    try makeTestDir(arena, fixed);
+    try writeTestFile(arena, try std.fs.path.join(arena, &.{ fixed, "file" }), "the tree's own\n");
+    const over = try std.fs.path.join(arena, &.{ root, "over-file" });
+    try writeTestFile(arena, over, "bound over it\n");
+
+    // A directory beside the root, which `/../<its name>` would be.
+    const beside = try std.fmt.allocPrint(arena, "{s}-beside", .{root});
+    try makeTestDir(arena, beside);
+    const climbing = try std.fmt.allocPrint(arena, "/../{s}/made", .{std.fs.path.basename(beside)});
+
+    enterOrEndUnmeasured(.{ .new_net = true, .mount = true });
+
+    const climbed = namespace.buildRoot(arena, root, &.{
+        .{ .bind = .{ .source = fixed, .target = climbing, .read_only = true } },
+    }, false, namespace.default_deny_notice, null);
+    const made = try std.fs.path.joinZ(arena, &.{ beside, "made" });
+    const made_rc = linux.open(made.ptr, .{ .PATH = true }, 0);
+    if (linux.errno(made_rc) == .SUCCESS) return 10;
+    if (climbed) |_| return 11 else |_| {}
+
+    namespace.buildRoot(arena, root, &.{
+        .{ .bind = .{ .source = work, .target = "/work", .read_only = false } },
+        .{ .deny = .{ .target = "/work/secret" } },
+        .{ .bind = .{ .source = fixed, .target = "/fixed", .read_only = true } },
+        .{ .bind = .{ .source = over, .target = "/fixed/file", .read_only = true } },
+    }, false, namespace.default_deny_notice, null) catch |err| {
+        std.debug.print("mounts-hold: the root was not built: {s}\n", .{@errorName(err)});
+        return 3;
+    };
+
+    var buffer: [128]u8 = undefined;
+    const denied = try std.fs.path.joinZ(arena, &.{ root, "work/secret" });
+    const denied_rc = linux.open(denied.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(denied_rc) != .SUCCESS) return 20;
+    if (!std.mem.eql(u8, readToEnd(@intCast(denied_rc), &buffer), namespace.default_deny_notice)) return 21;
+    _ = linux.close(@intCast(denied_rc));
+    if (linux.errno(linux.open(denied.ptr, .{ .ACCMODE = .WRONLY }, 0)) != .ROFS) return 22;
+
+    const bound = try std.fs.path.joinZ(arena, &.{ root, "fixed/file" });
+    const bound_rc = linux.open(bound.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(bound_rc) != .SUCCESS) return 30;
+    if (!std.mem.eql(u8, readToEnd(@intCast(bound_rc), &buffer), "bound over it\n")) return 31;
+    _ = linux.close(@intCast(bound_rc));
+
+    const fresh = try std.fs.path.joinZ(arena, &.{ root, "fixed/new" });
+    if (linux.errno(linux.open(fresh.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644)) != .ROFS) return 40;
+    return 0;
+}
+
 fn makeTestDir(arena: std.mem.Allocator, path: []const u8) !void {
     const path_z = try arena.dupeSentinel(u8, path, 0);
     switch (linux.errno(linux.mkdir(path_z.ptr, 0o755))) {
@@ -700,7 +894,11 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         return 2;
     }
     // A filter installed here is inherited across the fork `sandbox.spawn` does and would kill its unshare.
-    const builds_own_root = std.mem.eql(u8, args[1], "read-home") or
+    const builds_own_root = std.mem.startsWith(u8, args[1], mount_through_link) or
+        std.mem.eql(u8, args[1], "mark-race") or
+        std.mem.eql(u8, args[1], "mounts-hold") or
+        std.mem.eql(u8, args[1], "spawn-substitute-link") or
+        std.mem.eql(u8, args[1], "read-home") or
         std.mem.eql(u8, args[1], "write-readonly") or
         std.mem.eql(u8, args[1], "delete-mounted-file") or
         std.mem.eql(u8, args[1], "write-readonly-submount") or
@@ -781,7 +979,10 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         std.mem.eql(u8, args[1], "landlock-truncate-outside") or
         std.mem.eql(u8, args[1], "landlock-truncate-inside");
 
-    const needs_id_arg = std.mem.eql(u8, args[1], "spawn-signal-host") or
+    const needs_id_arg = std.mem.startsWith(u8, args[1], mount_through_link) or
+        std.mem.eql(u8, args[1], "mark-race") or
+        std.mem.eql(u8, args[1], "spawn-substitute-link") or
+        std.mem.eql(u8, args[1], "spawn-signal-host") or
         std.mem.eql(u8, args[1], "spawn-open-fds") or
         std.mem.eql(u8, args[1], "spawn-forge-exit") or
         std.mem.eql(u8, args[1], "spawned-forge-exit") or
@@ -1974,6 +2175,59 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         // Exit 1 is the fault: the bind landed on the host secret.
         if (escaped) return 1;
         if (build_result) |_| return 5 else |err| return if (err == error.BindSourceIsSymlink) 0 else 5;
+    }
+    if (std.mem.startsWith(u8, args[1], mount_through_link)) {
+        return mountThroughLink(arena, args[1][mount_through_link.len..], root_arg, id_arg);
+    }
+    if (std.mem.eql(u8, args[1], "mark-race")) return markRace(arena, root_arg, id_arg);
+    if (std.mem.eql(u8, args[1], "mounts-hold")) return mountsHold(arena, root_arg);
+    if (std.mem.eql(u8, args[1], "spawn-substitute-link")) {
+        // What a tree bound at /etc can hold: `ssl` as a link with an absolute target. On
+        // openSUSE the machine's own /etc is so, and an image a project names can be.
+        const kept = "the machine's own bundle\n";
+        const certs = try std.fs.path.join(arena, &.{ id_arg, "certs" });
+        try makeTestDir(arena, certs);
+        const bundle = try std.fs.path.join(arena, &.{ certs, "ca-certificates.crt" });
+        try writeTestFile(arena, bundle, kept);
+
+        const host_etc = try std.fs.path.join(arena, &.{ root_arg, ".host-etc" });
+        try makeTestDir(arena, host_etc);
+        const link_z = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ host_etc, "ssl" }), 0);
+        const outside_z = try arena.dupeSentinel(u8, id_arg, 0);
+        if (linux.errno(linux.symlink(outside_z.ptr, link_z.ptr)) != .SUCCESS) return 3;
+
+        const base = try baseEscapeConfig(arena);
+        const mounts = try std.mem.concat(arena, namespace.Mount, &.{
+            base.mounts,
+            &.{.{ .bind = .{ .source = host_etc, .target = "/etc", .read_only = true } }},
+        });
+        const rules = try std.mem.concat(arena, sandbox.Rule, &.{
+            base.rules,
+            &.{.{ .path = "/etc", .access = landlock.AccessFs.read_only }},
+        });
+
+        // Whether the sandbox starts is not the point: the machine's file is.
+        _ = sandbox.spawn(arena, .{
+            .root = root_arg,
+            .mounts = mounts,
+            .rules = rules,
+            .cwd = "/",
+            .env = &.{},
+            .network = .none,
+            .substitutions = &.{
+                .{ .link = .{ .target = "/etc/ssl/certs/ca-certificates.crt", .link_to = "/probe" } },
+            },
+            .owned_directories = &.{.{ .target = "/etc" }},
+        }, &.{ "/probe", "spawned-owned-directory" }, .{}) catch |err| endIfNothingMeasured(err);
+
+        // Exit 1 is the fault: the machine's file was taken away, or a link is in its place.
+        const bundle_z = try arena.dupeSentinel(u8, bundle, 0);
+        const fd_rc = linux.open(bundle_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+        if (linux.errno(fd_rc) != .SUCCESS) return 1;
+        const fd: i32 = @intCast(fd_rc);
+        defer _ = linux.close(fd);
+        var buffer: [64]u8 = undefined;
+        return if (std.mem.eql(u8, readToEnd(fd, &buffer), kept)) 0 else 1;
     }
     if (std.mem.eql(u8, args[1], "deny-intermediate-symlink")) {
         const work = try std.fs.path.join(arena, &.{ root_arg, "work" });
