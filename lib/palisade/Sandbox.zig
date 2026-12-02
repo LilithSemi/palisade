@@ -785,6 +785,8 @@ pub const SetupError = error{
     CgroupJoinFailed,
     ResourceLimitFailed,
     CloseFdsFailed,
+    /// The environment a fork inherited could not be taken out of memory.
+    EnvironmentScrubFailed,
     NamespaceFailed,
     ScratchMountFailed,
     MountTreeFailed,

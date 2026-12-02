@@ -37,6 +37,7 @@ const SetupStep = enum(u8) {
     stdin_redirect,
     process_group,
     close_fds,
+    environment,
     cgroup_join,
     resource_limits,
     namespace,
@@ -398,6 +399,10 @@ pub fn spawn(
         }
 
         resetSignalState();
+        // PID 1 of the sandbox is a fork of the caller and keeps the caller's
+        // environment, which `/proc/1/environ` would hand to a program inside.
+        afterfork.scrubEnvironment() catch |err|
+            die(write_fd, config.stderr_fd, .environment, err);
         newProcessGroup(write_fd, config.stderr_fd);
 
         switch (config.containment) {
@@ -1282,6 +1287,7 @@ fn setupErrorFor(step: SetupStep) SetupError {
         .stdin_redirect => error.StdinRedirectFailed,
         .process_group => error.ProcessGroupFailed,
         .close_fds => error.CloseFdsFailed,
+        .environment => error.EnvironmentScrubFailed,
         .cgroup_join => error.CgroupJoinFailed,
         .resource_limits => error.ResourceLimitFailed,
         .namespace => error.NamespaceFailed,
