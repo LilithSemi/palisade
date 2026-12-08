@@ -1,4 +1,4 @@
-//! Cgroup v2 resource limits: resident memory and process count.
+//! Cgroup v2 resource limits: resident memory, process count and CPU time.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -162,7 +162,9 @@ fn refusal(errno_value: linux.E) usize {
     return @bitCast(-@as(isize, @backingInt(errno_value)));
 }
 
-pub const Step = enum { make_dir, open_procs, write_memory_max, write_pids_max, remove_dir };
+pub const Step = enum { make_dir, open_procs, write_memory_max, write_pids_max, write_cpu_max, remove_dir };
+
+const cpu_period_us = 100_000;
 
 pub const Diagnostic = struct {
     step: Step,
@@ -187,10 +189,16 @@ pub const Cgroup = struct {
     path_buffer: [std.fs.max_path_bytes]u8 = undefined,
     path_len: usize = 0,
     procs_fd: i32 = -1,
+    dir_fd: i32 = -1,
     last_failure: ?Diagnostic = null,
 
     pub fn path(self: *const Cgroup) []const u8 {
         return self.path_buffer[0..self.path_len];
+    }
+
+    /// The descriptor of the cgroup directory, for forkInto. It is -1 unless support is `.ok`.
+    pub fn dirFd(self: *const Cgroup) i32 {
+        return self.dir_fd;
     }
 
     pub fn failure(self: *const Cgroup) ?Diagnostic {
@@ -201,9 +209,8 @@ pub const Cgroup = struct {
     /// stale siblings that match the prefix. For each match whose owner pid is dead, it kills
     /// every process in that cgroup, then removes it. Use a prefix that no other program uses.
     /// The caller must check the prefix with validPrefix first.
-    pub fn create(name_prefix: []const u8, memory_bytes: ?u64, processes: ?u64, name_seed: u64) Cgroup {
+    pub fn create(name_prefix: []const u8, memory_bytes: ?u64, processes: ?u64, cpu_quota_millis: ?u32, name_seed: u64) Cgroup {
         std.debug.assert(validPrefix(name_prefix));
-        std.debug.assert(memory_bytes != null or processes != null);
 
         var self = Cgroup{ .support = .{ .unsupported = .no_cgroup2_tree } };
 
@@ -229,10 +236,10 @@ pub const Cgroup = struct {
 
         var found_a_delegating_parent = false;
         while (true) {
-            if (delegatesWantedControllers(parent_buffer[0..parent_len])) {
+            if (delegatesWantedControllers(parent_buffer[0..parent_len], cpu_quota_millis != null)) {
                 found_a_delegating_parent = true;
                 if (self.makeUnder(name_prefix, parent_buffer[0..parent_len], name_seed)) {
-                    self.applyLimits(memory_bytes, processes);
+                    self.applyLimits(memory_bytes, processes, cpu_quota_millis);
                     return self;
                 }
             }
@@ -259,6 +266,43 @@ pub const Cgroup = struct {
         self.procs_fd = -1;
     }
 
+    /// Rewrites the limits of a live cgroup. A null memory or process count means no limit.
+    /// A null quota means no CPU limit, and a missing cpu controller is then not an error. Returns null on success.
+    pub fn update(self: *Cgroup, memory_bytes: ?u64, processes: ?u64, cpu_quota_millis: ?u32) ?Diagnostic {
+        if (!self.support.applied()) {
+            return .{ .step = .write_memory_max, .errno = @backingInt(linux.E.NODEV) };
+        }
+
+        var number: [32]u8 = undefined;
+
+        const memory_text = if (memory_bytes) |bytes|
+            std.fmt.bufPrint(&number, "{d}", .{bytes}) catch return .{ .step = .write_memory_max, .errno = 0 }
+        else
+            "max";
+        if (writeFileAt(self.path(), "memory.max", memory_text)) |errno| {
+            return .{ .step = .write_memory_max, .errno = errno };
+        }
+        _ = writeFileAt(self.path(), "memory.swap.max", if (memory_bytes != null) "0" else "max");
+
+        const processes_text = if (processes) |count|
+            std.fmt.bufPrint(&number, "{d}", .{count}) catch return .{ .step = .write_pids_max, .errno = 0 }
+        else
+            "max";
+        if (writeFileAt(self.path(), "pids.max", processes_text)) |errno| {
+            return .{ .step = .write_pids_max, .errno = errno };
+        }
+
+        var cpu_buffer: [48]u8 = undefined;
+        const cpu_text = cpuMaxText(&cpu_buffer, cpu_quota_millis) orelse {
+            return .{ .step = .write_cpu_max, .errno = 0 };
+        };
+        if (writeFileAt(self.path(), "cpu.max", cpu_text)) |errno| {
+            const missing_controller = cpu_quota_millis == null and errno == @backingInt(linux.E.NOENT);
+            if (!missing_controller) return .{ .step = .write_cpu_max, .errno = errno };
+        }
+        return null;
+    }
+
     pub fn readEvents(self: *const Cgroup) Events {
         if (!self.support.applied()) return .{};
         return .{
@@ -267,8 +311,11 @@ pub const Cgroup = struct {
         };
     }
 
+    /// Calling destroy again retries a removal that failed, and failure() is then null once the directory is gone.
     pub fn destroy(self: *Cgroup) void {
         self.closeProcsFd();
+        if (self.dir_fd >= 0) _ = linux.close(self.dir_fd);
+        self.dir_fd = -1;
         if (!self.support.applied()) return;
 
         var path_z: [std.fs.max_path_bytes]u8 = undefined;
@@ -285,9 +332,10 @@ pub const Cgroup = struct {
             _ = linux.close(dir_fd);
         }
 
-        if (removeWhenEmpty(linux.AT.FDCWD, zeroed)) |errno| {
-            self.last_failure = .{ .step = .remove_dir, .errno = errno };
-        }
+        self.last_failure = if (removeWhenEmpty(linux.AT.FDCWD, zeroed)) |errno|
+            .{ .step = .remove_dir, .errno = errno }
+        else
+            null;
     }
 
     fn makeUnder(self: *Cgroup, name_prefix: []const u8, parent: []const u8, name_seed: u64) bool {
@@ -326,7 +374,7 @@ pub const Cgroup = struct {
         return true;
     }
 
-    fn applyLimits(self: *Cgroup, memory_bytes: ?u64, processes: ?u64) void {
+    fn applyLimits(self: *Cgroup, memory_bytes: ?u64, processes: ?u64, cpu_quota_millis: ?u32) void {
         var number: [32]u8 = undefined;
 
         if (memory_bytes) |bytes| {
@@ -348,6 +396,16 @@ pub const Cgroup = struct {
             }
         }
 
+        if (cpu_quota_millis != null) {
+            var cpu_buffer: [48]u8 = undefined;
+            const text = cpuMaxText(&cpu_buffer, cpu_quota_millis) orelse {
+                return self.failWrite(.write_cpu_max, 0);
+            };
+            if (writeFileAt(self.path(), "cpu.max", text)) |errno| {
+                return self.failWrite(.write_cpu_max, errno);
+            }
+        }
+
         var procs: [std.fs.max_path_bytes]u8 = undefined;
         const procs_len = joinPath(&procs, self.path(), "cgroup.procs") orelse {
             return self.failWrite(.open_procs, 0);
@@ -361,6 +419,16 @@ pub const Cgroup = struct {
             return self.failWrite(.open_procs, @backingInt(linux.errno(fd_rc)));
         }
         self.procs_fd = @intCast(fd_rc);
+
+        var dir_path_z: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_z = nullTerminate(&dir_path_z, self.path()) orelse {
+            return self.failWrite(.open_procs, 0);
+        };
+        const dir_rc = linux.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(dir_rc) != .SUCCESS) {
+            return self.failWrite(.open_procs, @backingInt(linux.errno(dir_rc)));
+        }
+        self.dir_fd = @intCast(dir_rc);
 
         self.support = .ok;
     }
@@ -381,6 +449,12 @@ pub const Cgroup = struct {
         return 0;
     }
 };
+
+fn cpuMaxText(buffer: []u8, cpu_quota_millis: ?u32) ?[]const u8 {
+    const millis = cpu_quota_millis orelse return std.fmt.bufPrint(buffer, "max {d}", .{cpu_period_us}) catch null;
+    const quota = @as(u64, millis) * (cpu_period_us / 1000);
+    return std.fmt.bufPrint(buffer, "{d} {d}", .{ quota, cpu_period_us }) catch null;
+}
 
 pub fn validPrefix(name_prefix: []const u8) bool {
     if (name_prefix.len < 1 or name_prefix.len > 32) return false;
@@ -576,18 +650,25 @@ fn readSelfCgroup(buffer: []u8) ?[]const u8 {
     return null;
 }
 
-fn delegatesWantedControllers(dir: []const u8) bool {
+fn delegatesWantedControllers(dir: []const u8, needs_cpu: bool) bool {
     var buffer: [max_control_file_bytes]u8 = undefined;
     const contents = readFileAt(dir, "cgroup.subtree_control", &buffer) orelse return false;
+    return delegatesIn(contents, needs_cpu);
+}
+
+fn delegatesIn(contents: []const u8, needs_cpu: bool) bool {
     for (&wanted_controllers) |wanted| {
-        var found = false;
-        var names = std.mem.tokenizeAny(u8, contents, " \n\r\t");
-        while (names.next()) |name| {
-            if (std.mem.eql(u8, name, wanted)) found = true;
-        }
-        if (!found) return false;
+        if (!hasToken(contents, wanted)) return false;
     }
-    return true;
+    return !needs_cpu or hasToken(contents, "cpu");
+}
+
+fn hasToken(contents: []const u8, wanted: []const u8) bool {
+    var names = std.mem.tokenizeAny(u8, contents, " \n\r\t");
+    while (names.next()) |name| {
+        if (std.mem.eql(u8, name, wanted)) return true;
+    }
+    return false;
 }
 
 fn parentOf(dir: []const u8, root_len: usize) ?usize {
@@ -752,7 +833,7 @@ test "the vantage tells this machine's own tree from a namespace's view of it" {
     if (here == .none) return error.SkipZigTest;
 
     {
-        var group = Cgroup.create("palisade.", 64 << 20, 16, 0xC06400);
+        var group = Cgroup.create("palisade.", 64 << 20, 16, null, 0xC06400);
         defer group.destroy();
         if (group.support == .ok) try std.testing.expectEqual(Vantage.own, here);
     }
@@ -806,7 +887,7 @@ test "the vantage tells this machine's own tree from a namespace's view of it" {
 test "a cgroup is made, holds the limits asked for, and is removed again" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
-    var group = Cgroup.create("palisade.", 64 << 20, 16, 0xC0FFEE);
+    var group = Cgroup.create("palisade.", 64 << 20, 16, null, 0xC0FFEE);
     defer group.destroy();
 
     switch (group.support) {
@@ -865,7 +946,7 @@ fn testDelegatingAncestor(buffer: []u8) ?usize {
 
     var len = joinPath(buffer, root, relative) orelse return null;
     while (true) {
-        if (delegatesWantedControllers(buffer[0..len])) return len;
+        if (delegatesWantedControllers(buffer[0..len], false)) return len;
         len = parentOf(buffer[0..len], root.len) orelse return null;
     }
 }
@@ -1180,7 +1261,7 @@ test "a limit file that cannot be opened is recorded as its step" {
     @memcpy(group.path_buffer[0..missing.len], missing);
     group.path_len = missing.len;
 
-    group.applyLimits(64 << 20, null);
+    group.applyLimits(64 << 20, null, null);
 
     try std.testing.expectEqual(@as(?Diagnostic, Diagnostic{
         .step = .write_memory_max,
@@ -1209,4 +1290,56 @@ test "ownedCgroupPid only reads names under the given prefix" {
     try std.testing.expectEqual(@as(?linux.pid_t, null), ownedCgroupPid("palisade.", "palisadex.1.0"));
     try std.testing.expectEqual(@as(?linux.pid_t, 1), ownedCgroupPid("other.", "other.1.0"));
     try std.testing.expectEqual(@as(?linux.pid_t, null), ownedCgroupPid("other.", "palisade.1.0"));
+}
+
+test "the cpu controller is required only when a quota is asked" {
+    try std.testing.expect(delegatesIn("memory pids\n", false));
+    try std.testing.expect(!delegatesIn("memory pids\n", true));
+    try std.testing.expect(delegatesIn("cpu memory pids\n", true));
+    try std.testing.expect(delegatesIn("cpu memory pids\n", false));
+    try std.testing.expect(!delegatesIn("cpu memory\n", true));
+    try std.testing.expect(!delegatesIn("cpuset memory pids\n", true));
+}
+
+test "cpu.max is written in a 100000 microsecond period" {
+    var buffer: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("150000 100000", cpuMaxText(&buffer, 1500).?);
+    try std.testing.expectEqualStrings("10000 100000", cpuMaxText(&buffer, 100).?);
+    try std.testing.expectEqualStrings("max 100000", cpuMaxText(&buffer, null).?);
+}
+
+test "update refuses a cgroup that is not live" {
+    var group = Cgroup{ .support = .{ .unavailable = .create_refused } };
+    const diag = group.update(64 << 20, null, null).?;
+    try std.testing.expectEqual(Step.write_memory_max, diag.step);
+    try std.testing.expectEqual(@backingInt(linux.E.NODEV), diag.errno);
+}
+
+test "update rewrites the limits of a live cgroup" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var group = Cgroup.create("palisade.", 64 << 20, 16, 1500, 0xC0FFEF);
+    defer group.destroy();
+    if (group.support != .ok) return error.SkipZigTest;
+
+    var buffer: [max_control_file_bytes]u8 = undefined;
+    try std.testing.expect(group.dirFd() >= 0);
+    const quota = readFileAt(group.path(), "cpu.max", &buffer).?;
+    try std.testing.expectEqualStrings("150000 100000", std.mem.trim(u8, quota, " \n"));
+
+    try std.testing.expectEqual(@as(?Diagnostic, null), group.update(128 << 20, 32, 2000));
+    const memory_max = readFileAt(group.path(), "memory.max", &buffer).?;
+    try std.testing.expectEqualStrings("134217728", std.mem.trim(u8, memory_max, " \n"));
+    const pids_max = readFileAt(group.path(), "pids.max", &buffer).?;
+    try std.testing.expectEqualStrings("32", std.mem.trim(u8, pids_max, " \n"));
+    const cpu_max = readFileAt(group.path(), "cpu.max", &buffer).?;
+    try std.testing.expectEqualStrings("200000 100000", std.mem.trim(u8, cpu_max, " \n"));
+
+    try std.testing.expectEqual(@as(?Diagnostic, null), group.update(null, null, null));
+    const memory_open = readFileAt(group.path(), "memory.max", &buffer).?;
+    try std.testing.expectEqualStrings("max", std.mem.trim(u8, memory_open, " \n"));
+    const pids_open = readFileAt(group.path(), "pids.max", &buffer).?;
+    try std.testing.expectEqualStrings("max", std.mem.trim(u8, pids_open, " \n"));
+    const cpu_open = readFileAt(group.path(), "cpu.max", &buffer).?;
+    try std.testing.expectEqualStrings("max 100000", std.mem.trim(u8, cpu_open, " \n"));
 }

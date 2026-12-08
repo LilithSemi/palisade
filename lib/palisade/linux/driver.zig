@@ -300,6 +300,7 @@ pub fn spawn(
                 best.name_prefix,
                 config.limits.memory_bytes,
                 config.limits.processes,
+                null,
                 cgroup_seed.fetchAdd(1, .monotonic),
             )
         else
@@ -3273,7 +3274,7 @@ fn measureSuppliedPlacement(
 }
 
 fn makeTestCgroupPair(pair: *TestCgroupPair) bool {
-    var probe = cgroup.Cgroup.create("palisade.", 1 << 30, 64, 0xC10E0);
+    var probe = cgroup.Cgroup.create("palisade.", 1 << 30, 64, null, 0xC10E0);
     defer probe.destroy();
     if (!probe.support.applied()) return false;
 
