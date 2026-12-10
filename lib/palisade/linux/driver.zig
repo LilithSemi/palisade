@@ -238,6 +238,8 @@ pub fn spawn(
     if (!placementIsPossible(kernel, config.containment)) return error.CgroupPlacementUnsupported;
 
     const abi = landlock.probeAbi() catch return error.LandlockUnavailable;
+    if (abi < config.min_landlock_abi) return error.LandlockAbiTooLow;
+    if (config.landlock_scope.any() and !landlock.featuresFor(abi).scope) return error.LandlockAbiTooLow;
     if (run.reports.landlock) |report| report.* = .{ .abi = abi, .features = landlock.featuresFor(abi) };
 
     const seccomp_options = seccompOptionsFor(config.seccomp_options, config);
@@ -1826,7 +1828,7 @@ fn applyLayers(
         dieCapabilities(write_fd, config.stderr_fd, err, cap_diag);
 
     var landlock_diag: ?landlock.Diagnostic = null;
-    var ruleset = landlock.Ruleset.init(abi, &landlock_diag) catch |err|
+    var ruleset = landlock.Ruleset.initScoped(abi, config.landlock_scope, &landlock_diag) catch |err|
         dieLandlock(write_fd, config.stderr_fd, .landlock_init, err, landlock_diag);
     defer ruleset.deinit();
     for (config.rules) |rule| {
@@ -3464,6 +3466,16 @@ test "the filter a helper gets is the one seccomp.buildHelper makes, so allowing
     const plain_want = try seccomp.buildHelper(std.testing.allocator, &.{.write}, &.{}, helper_ready_fd);
     defer std.testing.allocator.free(plain_want);
     try std.testing.expectEqualSlices(bpf.Insn, plain_want, plain);
+}
+
+test "spawn refuses a kernel whose Landlock ABI is below the minimum" {
+    _ = landlock.probeAbi() catch return error.SkipZigTest;
+    var config = testConfig(test_net, &.{});
+    config.min_landlock_abi = std.math.maxInt(i32);
+    try std.testing.expectError(
+        error.LandlockAbiTooLow,
+        spawn(std.testing.allocator, config, &.{"/does-not-exist"}, .{}),
+    );
 }
 
 test "spawn refuses a helper whose keep fd is closed, before any child exists" {

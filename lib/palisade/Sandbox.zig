@@ -145,6 +145,13 @@ pub const Config = struct {
     stdout_fd: i32 = 1,
     stderr_fd: i32 = 2,
     hide_helpers: bool = false,
+    /// The lowest Landlock ABI the call accepts. A kernel below it makes `spawn` fail with
+    /// `LandlockAbiTooLow`. ABI 6 is Linux 6.12, and the first with a scope for signals.
+    min_landlock_abi: i32 = 6,
+    /// The program cannot signal a process outside its Landlock domain, such as a helper.
+    /// The abstract unix socket scope is off. With `network = .host` it cuts off host sockets such as D-Bus.
+    /// A scope on a kernel below ABI 6 makes `spawn` fail with `LandlockAbiTooLow`.
+    landlock_scope: landlock.Scope = .{ .signal = true },
     path_audit: bool = false,
     /// Selects an SELinux domain for the sandboxed program at `execve`.
     /// The host policy must define and permit this transition.
@@ -808,6 +815,8 @@ pub const SetupError = error{
 
 pub const SpawnError = error{
     LandlockUnavailable,
+    /// The kernel Landlock ABI is below `Config.min_landlock_abi`.
+    LandlockAbiTooLow,
     /// An SELinux exec context has no effect on an in-process entry callback.
     SelinuxRequiresExec,
     /// A descriptor named in `Helper.keep_fds` is not open.

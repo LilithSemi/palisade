@@ -681,15 +681,22 @@ test "a sandbox that was asked to record no path records none and still counts" 
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-test "a program that kills the reader watching it breaks its own opens" {
-    // A filter whose listener nobody holds answers every held call ENOSYS.
+test "a program cannot kill the reader watching it" {
     var scratch = try scratchRoot();
     defer scratch.cleanup();
     const term = try runProbeWithRoot("spawn-path-audit-killed", scratch.path());
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }
 
-test "a program that stops its reader cannot hold teardown" {
+test "a reader that is killed from outside breaks the opens it watches" {
+    // A filter whose listener nobody holds answers every held call ENOSYS.
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-path-audit-killed-outside", scratch.path());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "a program cannot stop the reader watching it" {
     // The outer probe has a three second alarm, so a missing reap fails and never hangs.
     var scratch = try scratchRoot();
     defer scratch.cleanup();
@@ -781,6 +788,13 @@ test "a process cannot signal a process outside the sandbox, and does not kill i
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
 
     try std.testing.expect(processIsAlive(victim_pid));
+}
+
+test "a process cannot signal a helper that runs beside it in the sandbox" {
+    var scratch = try scratchRoot();
+    defer scratch.cleanup();
+    const term = try runProbeWithRoot("spawn-signal-helper", scratch.path());
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, term);
 }
 
 test "a process cannot attach to a System V shared memory segment made outside the sandbox" {

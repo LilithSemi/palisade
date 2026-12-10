@@ -224,9 +224,38 @@ pub const AccessFs = packed struct(u64) {
     }
 };
 
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// What a domain refuses to reach outside itself.
+pub const Scope = struct {
+    /// A signal to a process outside the domain.
+    signal: bool = false,
+    /// A connect to an abstract unix socket made outside the domain.
+    abstract_unix_socket: bool = false,
+
+    pub fn any(self: Scope) bool {
+        return self.signal or self.abstract_unix_socket;
+    }
+
+    fn bits(self: Scope) u64 {
+        var out: u64 = 0;
+        if (self.abstract_unix_socket) out |= SCOPE_ABSTRACT_UNIX_SOCKET;
+        if (self.signal) out |= SCOPE_SIGNAL;
+        return out;
+    }
+};
+
 const RulesetAttr = extern struct {
     handled_access_fs: u64,
+    handled_access_net: u64 = 0,
+    scoped: u64 = 0,
 };
+
+/// A kernel refuses an attribute larger than it knows when the extra bytes are not zero, so send the short form when no scope is set.
+fn attrSizeFor(attr: RulesetAttr) usize {
+    return if (attr.scoped != 0) @sizeOf(RulesetAttr) else @offsetOf(RulesetAttr, "handled_access_net");
+}
 
 const PathBeneathAttr = extern struct {
     allowed_access: u64,
@@ -279,13 +308,25 @@ pub const Ruleset = struct {
     features: Features,
 
     pub fn init(abi: i32, diag: ?*?Diagnostic) RulesetError!Ruleset {
+        return create(abi, .{}, diag);
+    }
+
+    /// Like `init`, and the ruleset also holds the scopes in `scope`. They need ABI 6.
+    pub fn initScoped(abi: i32, scope: Scope, diag: ?*?Diagnostic) RulesetError!Ruleset {
+        return create(abi, scope, diag);
+    }
+
+    fn create(abi: i32, scope: Scope, diag: ?*?Diagnostic) RulesetError!Ruleset {
         const features = featuresFor(abi);
         const handled = AccessFs.all.maskFor(features);
-        var attr = RulesetAttr{ .handled_access_fs = handled.bits() };
+        var attr = RulesetAttr{
+            .handled_access_fs = handled.bits(),
+            .scoped = if (features.scope) scope.bits() else 0,
+        };
         const rc = linux.syscall3(
             .landlock_create_ruleset,
             @intFromPtr(&attr),
-            @sizeOf(RulesetAttr),
+            attrSizeFor(attr),
             0,
         );
         switch (linux.errno(rc)) {

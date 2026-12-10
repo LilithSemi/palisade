@@ -696,6 +696,94 @@ fn serveNothing(_: *anyopaque, _: i32) sandbox.Channel.ServeResult {
     return .done;
 }
 
+/// Reads the status file of a process into `buffer`. Returns null when the process is gone.
+fn readStatus(pid: linux.pid_t, buffer: []u8) ?[]const u8 {
+    var path: [32:0]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch return null;
+    const fd_rc = linux.open(text, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    const got = linux.read(fd, buffer.ptr, buffer.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    return buffer[0..got];
+}
+
+fn statusLine(status: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, key)) return std.mem.trim(u8, line[key.len..], " \t");
+    }
+    return null;
+}
+
+fn descendsFrom(pid: linux.pid_t, ancestor: linux.pid_t) bool {
+    var current = pid;
+    var depth: usize = 0;
+    var buffer: [2048]u8 = undefined;
+    while (depth < 8) : (depth += 1) {
+        const status = readStatus(current, &buffer) orelse return false;
+        const line = statusLine(status, "PPid:") orelse return false;
+        const parent = std.fmt.parseInt(linux.pid_t, line, 10) catch return false;
+        if (parent == ancestor) return true;
+        if (parent <= 1) return false;
+        current = parent;
+    }
+    return false;
+}
+
+/// The host pid of the reader that runs under `outer`, found by its pid inside the sandbox.
+fn findReader(outer: linux.pid_t) ?linux.pid_t {
+    const dir_rc = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (linux.errno(dir_rc) != .SUCCESS) return null;
+    const dir_fd: i32 = @intCast(dir_rc);
+    defer _ = linux.close(dir_fd);
+
+    var entries: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const rc = linux.getdents64(dir_fd, &entries, entries.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return null,
+        }
+        if (rc == 0) return null;
+
+        var offset: usize = 0;
+        while (offset < rc) {
+            const reclen = std.mem.readInt(u16, entries[offset + 16 ..][0..2], .little);
+            const name = std.mem.sliceTo(entries[offset + 19 .. offset + reclen], 0);
+            offset += reclen;
+            const pid = std.fmt.parseInt(linux.pid_t, name, 10) catch continue;
+            var buffer: [2048]u8 = undefined;
+            const status = readStatus(pid, &buffer) orelse continue;
+            const line = statusLine(status, "NSpid:") orelse continue;
+            var tokens = std.mem.tokenizeAny(u8, line, " \t");
+            var last: []const u8 = "";
+            while (tokens.next()) |token| last = token;
+            const inside = std.fmt.parseInt(linux.pid_t, last, 10) catch continue;
+            if (inside != reader_pid_in_namespace) continue;
+            if (descendsFrom(pid, outer)) return pid;
+        }
+    }
+}
+
+/// Runs in a forked child of the probe. Kills the reader from outside the sandbox, after it has served the program.
+fn killReaderFromOutside(outer: linux.pid_t) noreturn {
+    var tries: usize = 0;
+    while (tries < 500) : (tries += 1) {
+        if (findReader(outer)) |reader| {
+            var pause: linux.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+            _ = linux.nanosleep(&pause, null);
+            _ = linux.kill(reader, linux.SIG.KILL);
+            linux.exit(0);
+        }
+        var pause: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&pause, null);
+    }
+    linux.exit(1);
+}
+
 /// Prints every open descriptor, one per line, except the one this listing reads.
 fn printOpenFds() u8 {
     const dir_rc = linux.open("/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
@@ -836,6 +924,11 @@ fn writeOkRun(_: *anyopaque, channel_fd: ?i32, _: i32) u8 {
     return if (linux.errno(rc) == .SUCCESS) 0 else 1;
 }
 
+fn sleepRun(_: *anyopaque, _: ?i32, _: i32) u8 {
+    _ = linux.nanosleep(&.{ .sec = 30, .nsec = 0 }, null);
+    return 0;
+}
+
 fn exitOnlyRun(_: *anyopaque, _: ?i32, _: i32) u8 {
     return 0;
 }
@@ -925,6 +1018,7 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         std.mem.eql(u8, args[1], "spawn-landlock-escape") or
         std.mem.eql(u8, args[1], "spawn-network-escape") or
         std.mem.eql(u8, args[1], "spawn-signal-host") or
+        std.mem.eql(u8, args[1], "spawn-signal-helper") or
         std.mem.eql(u8, args[1], "spawn-shm-attach") or
         std.mem.eql(u8, args[1], "spawn-report-pid") or
         std.mem.eql(u8, args[1], "spawn-default-signal") or
@@ -945,6 +1039,7 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         std.mem.eql(u8, args[1], "spawn-path-audit-off") or
         std.mem.eql(u8, args[1], "spawn-path-audit-dynamic") or
         std.mem.eql(u8, args[1], "spawn-path-audit-killed") or
+        std.mem.eql(u8, args[1], "spawn-path-audit-killed-outside") or
         std.mem.eql(u8, args[1], "spawn-path-audit-stopped") or
         std.mem.eql(u8, args[1], "spawn-signal-middle-setsid") or
         std.mem.eql(u8, args[1], "spawn-memfd-exec") or
@@ -1544,6 +1639,12 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         if (kill_errno == .SUCCESS) return 0; // Reached the host process. The pid namespace never applied.
         return if (kill_errno == .SRCH) 1 else 5;
     }
+    if (std.mem.eql(u8, args[1], "spawned-signal-helper")) {
+        // The keeper is process 1, the helper is process 2 and this program is process 3.
+        if (linux.getpid() != 3) return 5;
+        const rc = linux.kill(2, .KILL);
+        return if (linux.errno(rc) == .SUCCESS) 0 else 1;
+    }
     if (std.mem.eql(u8, args[1], "spawned-shm-attach")) {
         const shmid = std.fmt.parseInt(usize, id_arg, 10) catch {
             std.debug.print("spawned-shm-attach: bad shmid argument\n", .{});
@@ -1649,6 +1750,15 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         if (linux.errno(before) != .SUCCESS) return 5;
         _ = linux.close(@intCast(before));
 
+        // The reader runs outside the program's Landlock domain, so the signal scope refuses the kill.
+        if (linux.errno(linux.kill(reader_pid_in_namespace, linux.SIG.KILL)) != .PERM) return 6;
+
+        const after = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
+        if (linux.errno(after) != .SUCCESS) return 7;
+        _ = linux.close(@intCast(after));
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "spawned-wait-reader-killed")) {
         // A supervisor that kept its own copy of the descriptor would leave the next open held forever.
         const on_alarm = linux.Sigaction{
             .handler = .{ .handler = endOnAlarm },
@@ -1656,7 +1766,6 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
             .flags = 0,
         };
         if (linux.errno(linux.sigaction(.ALRM, &on_alarm, null)) != .SUCCESS) return 10;
-
         const alarm: linux.itimerspec = .{
             .it_interval = .{ .sec = 0, .nsec = 0 },
             .it_value = .{ .sec = 10, .nsec = 0 },
@@ -1664,10 +1773,8 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         if (linux.errno(linux.setitimer(@backingInt(linux.ITIMER.REAL), &alarm, null)) != .SUCCESS)
             return 9;
 
-        if (linux.errno(linux.kill(reader_pid_in_namespace, linux.SIG.KILL)) != .SUCCESS) return 6;
-
         var tries: usize = 0;
-        while (tries < 1000) : (tries += 1) {
+        while (tries < 5000) : (tries += 1) {
             const after = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
             switch (linux.errno(after)) {
                 .SUCCESS => {
@@ -1686,7 +1793,7 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         const before = linux.openat(linux.AT.FDCWD, "/probe", .{ .ACCMODE = .RDONLY }, 0);
         if (linux.errno(before) != .SUCCESS) return 5;
         _ = linux.close(@intCast(before));
-        if (linux.errno(linux.kill(reader_pid_in_namespace, .STOP)) != .SUCCESS) return 6;
+        if (linux.errno(linux.kill(reader_pid_in_namespace, .STOP)) != .PERM) return 6;
         return 0;
     }
     if (std.mem.eql(u8, args[1], "spawned-leave-daemon")) {
@@ -2724,6 +2831,25 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
 
         return reportChildTerm(term);
     }
+    if (std.mem.eql(u8, args[1], "spawn-signal-helper")) {
+        const base = try baseEscapeConfig(arena);
+        const helpers = [_]sandbox.Helper{.{
+            .ptr = &channel_dummy,
+            .run = sleepRun,
+            .allowed = &.{ .nanosleep, .clock_nanosleep, .exit_group },
+        }};
+        const term = try sandbox.spawn(arena, .{
+            .root = root_arg,
+            .mounts = base.mounts,
+            .rules = base.rules,
+            .cwd = "/",
+            .env = &.{},
+            .network = .none,
+            .helpers = &helpers,
+        }, &.{ "/probe", "spawned-signal-helper" }, .{});
+
+        return reportChildTerm(term);
+    }
     if (std.mem.eql(u8, args[1], "spawn-shm-attach")) {
         const base = try baseEscapeConfig(arena);
         const term = try sandbox.spawn(arena, .{
@@ -2942,6 +3068,40 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
             .seccomp_options = .{ .traps = seccomp.TrapSet.full },
             .path_audit = true,
         }, &.{ "/probe", "spawned-kill-the-reader" }, .{ .reports = .{ .syscall_audit = &audit } });
+
+        switch (term) {
+            .exited => |code| if (code != 0) return 4,
+            else => return 4,
+        }
+        // The reader survived the kill attempt, so it reported and none is missing.
+        if (audit.paths.readers_absent != 0) return 5;
+        if (audit.paths.readers_unreported != 0) return 6;
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "spawn-path-audit-killed-outside")) {
+        const base = try baseEscapeConfig(arena);
+        var audit: sandbox.SyscallAudit = .{};
+
+        const me = linux.getpid();
+        const killer_rc = linux.fork();
+        if (linux.errno(killer_rc) != .SUCCESS) return 10;
+        if (killer_rc == 0) killReaderFromOutside(me);
+        const killer: linux.pid_t = @intCast(killer_rc);
+
+        const term = try sandbox.spawn(arena, .{
+            .root = root_arg,
+            .mounts = base.mounts,
+            .rules = base.rules,
+            .cwd = "/",
+            .env = &.{},
+            .network = .none,
+            .seccomp_options = .{ .traps = seccomp.TrapSet.full },
+            .path_audit = true,
+        }, &.{ "/probe", "spawned-wait-reader-killed" }, .{ .reports = .{ .syscall_audit = &audit } });
+
+        var killer_status: i32 = 0;
+        _ = linux.kill(killer, linux.SIG.KILL);
+        _ = linux.waitpid(killer, &killer_status, 0);
 
         switch (term) {
             .exited => |code| if (code != 0) return 4,
