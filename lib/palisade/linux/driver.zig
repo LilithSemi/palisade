@@ -582,6 +582,12 @@ pub fn spawn(
             if (path_record) |record| unmapPathRecord(record);
             applyLayers(allocator, config, abi, child_insns, write_fd, notify_fds[1]);
             armPdeathsig(write_fd, config.stderr_fd, middle_pidfd);
+            // A helper owns its channel. The program gets only a channel with no helper.
+            for (config.helpers) |helper| {
+                const index = helper.channel orelse continue;
+                _ = linux.close(child_ends[index]);
+                child_ends[index] = -1;
+            }
             if (run.entry) |entry|
                 runEntry(allocator, config, entry, write_fd, child_ends[0..channel_count])
             else
@@ -878,12 +884,20 @@ fn serveChannels(pid: linux.pid_t, channels: []const iface.Channel, pairs: []Pai
 /// Puts each channel end on its own number, `iface.channelFd(i)`, with
 /// close-on-exec off. A descriptor that sits on a channel number but does not
 /// belong there moves above the channel range and keeps close-on-exec. The
-/// channel numbers never move, because the helper filters name them.
+/// channel numbers never move, because the helper filters name them. An end
+/// below zero is a channel the program does not get, and its number stays empty.
 fn placeChannelFds(ends: []const i32, write_fd: *i32, others: []const *i32, report_fd: i32) void {
     std.debug.assert(ends.len <= iface.max_channels);
+    var live: [iface.max_channels]i32 = undefined;
     var slots: [iface.max_channels]i32 = undefined;
-    for (slots[0..ends.len], 0..) |*slot, index| slot.* = iface.channelFd(index);
-    placeFds(ends, slots[0..ends.len], write_fd, others, report_fd);
+    var count: usize = 0;
+    for (ends, 0..) |end, index| {
+        if (end < 0) continue;
+        live[count] = end;
+        slots[count] = iface.channelFd(index);
+        count += 1;
+    }
+    placeFds(live[0..count], slots[0..count], write_fd, others, report_fd);
 }
 
 fn placeFds(ends: []const i32, slots: []const i32, write_fd: *i32, others: []const *i32, report_fd: i32) void {
@@ -2584,6 +2598,36 @@ test "a channel end that already sits on its own number stays there, with close-
         placeChannelFds(&.{zero}, &write_fd, &.{}, fileno_stderr);
         const flags = linux.fcntl(zero, linux.F.GETFD, 0);
         if (linux.errno(flags) != .SUCCESS or flags != 0) std.process.exit(11);
+        std.process.exit(0);
+    }
+
+    var status: i32 = undefined;
+    const wait_rc = linux.waitpid(pid, &status, 0);
+    try std.testing.expectEqual(.SUCCESS, linux.errno(wait_rc));
+    try std.testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
+}
+
+test "a channel the program does not get leaves its number empty and the next one keeps its own" {
+    var pair = try channelPair();
+    defer closePair(&pair);
+
+    const fork_rc = linux.fork();
+    try std.testing.expectEqual(.SUCCESS, linux.errno(fork_rc));
+    const pid: linux.pid_t = @intCast(fork_rc);
+
+    if (pid == 0) {
+        const one = iface.channelFd(1);
+        const high = linux.fcntl(pair[1], linux.F.DUPFD_CLOEXEC, 100);
+        if (linux.errno(high) != .SUCCESS) std.process.exit(10);
+        _ = linux.close(iface.channelFd(0));
+        _ = linux.close(one);
+        var write_fd: i32 = -1;
+        placeChannelFds(&.{ -1, @intCast(high) }, &write_fd, &.{}, fileno_stderr);
+        const empty = linux.fcntl(iface.channelFd(0), linux.F.GETFD, 0);
+        if (linux.errno(empty) != .BADF) std.process.exit(11);
+        const flags = linux.fcntl(one, linux.F.GETFD, 0);
+        if (linux.errno(flags) != .SUCCESS or flags != 0) std.process.exit(12);
         std.process.exit(0);
     }
 

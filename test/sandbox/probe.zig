@@ -815,6 +815,21 @@ fn recordServe(ptr: *anyopaque, channel_fd: i32) sandbox.Channel.ServeResult {
     return .done;
 }
 
+/// Answers the program's question on a channel no helper owns: has the host recorded the helper's bytes.
+const Gate = struct {
+    recorder: *const Recorder,
+};
+
+fn gateServe(ptr: *anyopaque, channel_fd: i32) sandbox.Channel.ServeResult {
+    const gate: *Gate = @ptrCast(@alignCast(ptr));
+    var question: [1]u8 = undefined;
+    const got = linux.read(channel_fd, &question, question.len);
+    if (linux.errno(got) != .SUCCESS or got == 0) return .done;
+    const answer = if (gate.recorder.len > 0) channel_ack else "no ";
+    _ = linux.sendto(channel_fd, answer, answer.len, linux.MSG.NOSIGNAL, null, 0);
+    return .more;
+}
+
 fn writeOkRun(_: *anyopaque, channel_fd: ?i32, _: i32) u8 {
     const fd = channel_fd orelse return 1;
     const rc = linux.sendto(fd, "ok", 2, linux.MSG.NOSIGNAL, null, 0);
@@ -1716,16 +1731,16 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
     }
     if (std.mem.eql(u8, args[1], "spawned-exit-zero")) return 0;
     if (std.mem.eql(u8, args[1], "spawned-channel-wait")) {
-        // The host takes the helper's bytes, then answers `ack`. Peeking leaves the
-        // bytes in place, so this only sees `ack` once the host has recorded them.
-        const channel = sandbox.channelFd(0);
+        // The helper owns channel 0, so the program asks on channel 1 until the host has recorded the helper's bytes.
+        const channel = sandbox.channelFd(1);
         var tries: u32 = 0;
         while (tries < channel_wait_tries) : (tries += 1) {
-            var peek: [channel_ack.len]u8 = undefined;
-            const peeked = linux.recvfrom(channel, &peek, peek.len, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
-            if (linux.errno(peeked) == .SUCCESS and peeked == peek.len) {
-                return if (std.mem.eql(u8, &peek, channel_ack)) 0 else 1;
-            }
+            const sent = linux.sendto(channel, "?", 1, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(sent) != .SUCCESS) return 2;
+            var answer: [channel_ack.len]u8 = undefined;
+            const got = linux.recvfrom(channel, &answer, answer.len, 0, null, null);
+            if (linux.errno(got) != .SUCCESS or got != answer.len) return 3;
+            if (std.mem.eql(u8, &answer, channel_ack)) return 0;
             var pause: linux.timespec = .{ .sec = 0, .nsec = @intCast(channel_wait_step_ns) };
             _ = linux.nanosleep(&pause, null);
         }
@@ -3742,11 +3757,16 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         const fails = std.mem.eql(u8, args[1], "channel-helper-prepare-fails");
         var state: PairState = .{};
         var recorder: Recorder = .{};
-        const channels = [_]sandbox.Channel{.{
+        var gate: Gate = .{ .recorder = &recorder };
+        const channels = [_]sandbox.Channel{ .{
             .ptr = &recorder,
             .serve = .{ .call = recordServe, .max_requests = 1 },
             .hands_host_descriptor = false,
-        }};
+        }, .{
+            .ptr = &gate,
+            .serve = .{ .call = gateServe, .max_requests = channel_wait_tries },
+            .hands_host_descriptor = false,
+        } };
         const helpers = [_]sandbox.Helper{.{
             .ptr = &state,
             .run = pairRun,
@@ -3780,11 +3800,16 @@ fn runOperation(init: std.process.Init.Minimal) !u8 {
         else
             &.{ "/probe", "spawned-exit-zero" };
         var recorder: Recorder = .{};
-        const channels = [_]sandbox.Channel{.{
+        var gate: Gate = .{ .recorder = &recorder };
+        const channels = [_]sandbox.Channel{ .{
             .ptr = &recorder,
             .serve = .{ .call = recordServe, .max_requests = 1 },
             .hands_host_descriptor = false,
-        }};
+        }, .{
+            .ptr = &gate,
+            .serve = .{ .call = gateServe, .max_requests = channel_wait_tries },
+            .hands_host_descriptor = false,
+        } };
         const helpers = [_]sandbox.Helper{.{
             .ptr = &channel_dummy,
             .run = run,
