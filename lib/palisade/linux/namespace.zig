@@ -342,6 +342,9 @@ pub const Mount = union(enum) {
         source: []const u8,
         target: []const u8,
         read_only: bool = false,
+        /// A directory that `source` must stay under. A link in `source` resolves inside it,
+        /// and a link that leads out of it is refused. Null resolves `source` by itself.
+        beneath: ?[]const u8 = null,
     };
 
     pub const Overlay = struct {
@@ -395,6 +398,7 @@ pub const MountError = error{
     DenyTargetIsDirectory,
     DenyTargetIsSymlink,
     BindSourceIsSymlink,
+    BindSourceOutsideRoot,
     BindTargetIsSymlink,
     Unexpected,
 };
@@ -560,7 +564,7 @@ fn applyDenyMounts(
         const fd = try pinDenyTarget(allocator, root, deny.target, diag);
         defer _ = linux.close(fd);
 
-        const notice = try pinBindSource(source_z.ptr, diag);
+        const notice = try pinBindSource(source_z.ptr, null, diag);
         defer _ = linux.close(notice.fd);
         const tree_fd = try cloneTree(notice.fd, diag);
         defer _ = linux.close(tree_fd);
@@ -980,7 +984,7 @@ fn buildBindMount(allocator: std.mem.Allocator, root: []const u8, b: Mount.Bind,
     const source_z = try allocator.dupeSentinel(u8, b.source, 0);
     defer allocator.free(source_z);
 
-    const pinned = try pinBindSource(source_z.ptr, diag);
+    const pinned = try pinBindSource(source_z.ptr, b.beneath, diag);
     defer _ = linux.close(pinned.fd);
 
     const target_fd = try pinUnderRoot(root, b.target, pinned.kind, diag);
@@ -998,11 +1002,69 @@ const PinnedSource = struct {
     kind: PathKind,
 };
 
-fn pinBindSource(source: [*:0]const u8, diag: ?*?Diagnostic) MountError!PinnedSource {
-    const fd_rc = linux.open(source, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+const OpenHow = extern struct {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+};
+
+const resolve_no_magiclinks: u64 = 0x02;
+const resolve_beneath: u64 = 0x08;
+
+/// Opens `source` with a descriptor of its own part. With `beneath`, the kernel
+/// resolves every part of `source` under that directory and refuses a link
+/// that leaves it, so the name is not looked up a second time as text.
+fn openBindSource(source: [*:0]const u8, beneath: ?[]const u8, diag: ?*?Diagnostic) MountError!usize {
+    const root = beneath orelse return linux.open(source, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+
+    const whole = std.mem.span(source);
+    if (!std.mem.startsWith(u8, whole, root)) return error.BindSourceOutsideRoot;
+    const rest = std.mem.trimStart(u8, whole[root.len..], "/");
+    if (whole.len > root.len and whole[root.len] != '/' and !std.mem.endsWith(u8, root, "/")) {
+        return error.BindSourceOutsideRoot;
+    }
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (root.len >= root_buffer.len) return error.Unexpected;
+    @memcpy(root_buffer[0..root.len], root);
+    root_buffer[root.len] = 0;
+    const root_rc = linux.open(@ptrCast(&root_buffer), .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(root_rc)) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return error.NotPermitted,
+        else => |err| {
+            note(diag, .mount_source_open, err);
+            return error.SourceMissing;
+        },
+    }
+    const root_fd: i32 = @intCast(root_rc);
+    defer _ = linux.close(root_fd);
+
+    var rest_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (rest.len >= rest_buffer.len) return error.Unexpected;
+    const inside: [*:0]const u8 = if (rest.len == 0) "." else blk: {
+        @memcpy(rest_buffer[0..rest.len], rest);
+        rest_buffer[rest.len] = 0;
+        break :blk @ptrCast(&rest_buffer);
+    };
+    const flags: u32 = @bitCast(linux.O{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true });
+    const how: OpenHow = .{ .flags = flags, .mode = 0, .resolve = resolve_beneath | resolve_no_magiclinks };
+    return linux.syscall4(
+        .openat2,
+        @as(usize, @bitCast(@as(isize, root_fd))),
+        @intFromPtr(inside),
+        @intFromPtr(&how),
+        @sizeOf(OpenHow),
+    );
+}
+
+fn pinBindSource(source: [*:0]const u8, beneath: ?[]const u8, diag: ?*?Diagnostic) MountError!PinnedSource {
+    const fd_rc = try openBindSource(source, beneath, diag);
     switch (linux.errno(fd_rc)) {
         .SUCCESS => {},
         .LOOP => return error.BindSourceIsSymlink,
+        .XDEV => return error.BindSourceOutsideRoot,
+        .NOSYS => return error.KernelTooOld,
         .NOENT, .NOTDIR => |err| {
             notePath(diag, .mount_source_open, err, source);
             return error.SourceMissing;
@@ -1822,6 +1884,36 @@ test "a link the sandbox already has is left as it is, and one that says somethi
     var link_buffer: [64]u8 = undefined;
     const says = link_buffer[0..try tmp.dir.readLink(io, "dev/fd", &link_buffer)];
     try std.testing.expectEqualStrings("/proc/other", says);
+}
+
+test "a bind source stays under the root the caller named" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buffer[0..try tmp.dir.realPath(io, &base_buffer)];
+    try tmp.dir.createDirPath(io, "root/real/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.symLink(io, "../outside", "root/leave", .{});
+    try tmp.dir.symLink(io, "real", "root/stay", .{});
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buffer, "{s}/root", .{base});
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+
+    const inside = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/stay/sub", .{root}, 0);
+    const kept = try pinBindSource(inside.ptr, root, null);
+    _ = linux.close(kept.fd);
+    try std.testing.expectEqual(PathKind.directory, kept.kind);
+
+    const out = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/leave/x", .{root}, 0);
+    try std.testing.expectError(error.BindSourceOutsideRoot, pinBindSource(out.ptr, root, null));
+
+    const away = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/outside", .{base}, 0);
+    try std.testing.expectError(error.BindSourceOutsideRoot, pinBindSource(away.ptr, root, null));
 }
 
 test "a substitution that names nothing makes no call at all" {
